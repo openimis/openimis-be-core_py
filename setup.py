@@ -36,6 +36,7 @@ setup(
         "uuid6",
         "cryptography",
         "django-otp",
+        "argon2-cffi",
     ],
     classifiers=[
         "Environment :: Web Environment",
