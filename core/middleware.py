@@ -12,6 +12,7 @@ from core.utils import (
     clear_history_context,
     clear_original_user,
     get_original_user,
+    is_production_mode,
 )
 
 
@@ -95,7 +96,7 @@ class SecurityHeadersMiddleware:
     def __call__(self, request):
         response = self.get_response(request)
 
-        if settings.MODE == "PROD":
+        if is_production_mode():
             response["Strict-Transport-Security"] = (
                 "max-age=63072000; includeSubDomains"
             )
@@ -116,8 +117,7 @@ class GraphQLRateLimitMiddleware:
         group = settings.RATELIMIT_GROUP
         key = settings.RATELIMIT_KEY
         rate = settings.RATELIMIT_RATE
-        mode = settings.MODE
-        if mode == "PROD" and request.path == "/api/graphql":
+        if is_production_mode() and request.path == "/api/graphql":
             rate_limited = is_ratelimited(
                 request=request,
                 group=group,
