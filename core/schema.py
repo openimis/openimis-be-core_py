@@ -226,7 +226,7 @@ class ParsedJSONString(graphene.JSONString):
 
 def _check_csrf_token(request):
     user_agent = request.headers.get("User-Agent", "")
-    mode = getattr(settings, "MODE", "")
+    mode = str(getattr(settings, "MODE", "")).lower()
     is_testing = getattr(settings, "IS_TESTING", False)
     if not (mode == 'dev' or is_testing or any(
         bypass in user_agent
