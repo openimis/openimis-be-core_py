@@ -52,6 +52,7 @@ def jwt_decode_user_key(token, context=None):
         issuer=jwt_settings.JWT_ISSUER,
         algorithms=[jwt_settings.JWT_ALGORITHM],
     )
+    db_user = None
     if not_validated and not_validated.get("username"):
         user_class = apps.get_model("core", "User")
         # no .only() here: it clones the queryset and drops the result cache
@@ -66,7 +67,7 @@ def jwt_decode_user_key(token, context=None):
             key = get_jwt_key(encode=False)
     else:
         key = get_jwt_key(encode=False)
-    return jwt.decode(
+    payload = jwt.decode(
         token,
         key,
         options={
@@ -79,6 +80,12 @@ def jwt_decode_user_key(token, context=None):
         issuer=jwt_settings.JWT_ISSUER,
         algorithms=[jwt_settings.JWT_ALGORITHM],
     )
+    from core.token_revocation import is_token_revoked
+
+    i_user = db_user.i_user if db_user is not None else None
+    if is_token_revoked(payload, i_user):
+        raise jwt.InvalidTokenError("Token has been revoked")
+    return payload
 
 
 def get_jwt_key(encode=True, context=None, payload=None):

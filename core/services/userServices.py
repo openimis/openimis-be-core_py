@@ -11,6 +11,7 @@ from django.utils.http import urlencode
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
+from core.token_revocation import revoke_user_tokens
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
@@ -50,11 +51,13 @@ def create_or_update_interactive_user(user_id, data, user_maker, connected):
         i_user = InteractiveUser.objects.filter(
             validity_to__isnull=True, login_name=data_subset["login_name"]
         ).first()
+    password_changed = False
     if i_user:
         i_user.save_history()
         [setattr(i_user, k, v) for k, v in data_subset.items()]
         if "password" in data:
             i_user.set_password(data["password"])
+            password_changed = True
         created = False
     else:
         i_user = InteractiveUser(**data_subset)
@@ -72,6 +75,10 @@ def create_or_update_interactive_user(user_id, data, user_maker, connected):
     # silent: roles, districts and officer villages live in other tables, so a
     # mutation that only changes those leaves the interactive user untouched
     i_user.save(silent=True)
+    if password_changed:
+        # An admin resetting a password is also how a compromised account is
+        # cut off: tokens issued before the change must stop working (OP-3372).
+        revoke_user_tokens(i_user.login_name)
     create_or_update_user_roles(i_user, data.get("roles", []), user_maker.id_for_audit)
     if "districts" in data:
         create_or_update_user_districts(
@@ -285,6 +292,7 @@ def change_user_password(
 
     user_to_update.set_password(new_password)
     user_to_update.save()
+    revoke_user_tokens(user_to_update.username)
 
 
 def set_user_password(request, username, token, password):
@@ -292,6 +300,7 @@ def set_user_password(request, username, token, password):
     if default_token_generator.check_token(user, token):
         user.set_password(password)
         user.save()
+        revoke_user_tokens(user.username)
     else:
         raise ValidationError("Invalid Token")
 

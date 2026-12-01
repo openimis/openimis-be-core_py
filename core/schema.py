@@ -24,6 +24,10 @@ from graphql_jwt.mutations import JSONWebTokenMutation, mixins
 from graphql_jwt.decorators import login_required
 from graphql_jwt.refresh_token.shortcuts import get_refresh_token
 from graphql_jwt.settings import jwt_settings
+from graphql_jwt.utils import get_credentials
+
+from core.jwt import jwt_decode_user_key
+from core.token_revocation import revoke_token
 import graphene_django_optimizer as gql_optimizer
 from core.services import (
     create_or_update_interactive_user,
@@ -2449,11 +2453,55 @@ class LogoutMutation(graphene.Mutation):
     def mutate(cls, root, info):
         request = info.context
 
+        cls._revoke_access_token(request)
         cls._revoke_refresh_token(request)
         cls._flush_django_session(request)
         cls._delete_auth_cookies(request)
+        cls._forget_presented_credentials(request)
 
         return cls(success=True)
+
+    @staticmethod
+    def _forget_presented_credentials(request):
+        """Stop the rest of this request from authenticating with the revoked token.
+
+        graphql_jwt's middleware authenticates again for every field it
+        resolves while the user is anonymous, which django_logout just made
+        them. Unless LogoutMutation is in JWT_ALLOW_ANY_CLASSES, resolving
+        ``success`` would present the token revoked above and turn a
+        successful logout into "Invalid token".
+        """
+        request.META.pop(jwt_settings.JWT_AUTH_HEADER_NAME, None)
+        cookies = getattr(request, "COOKIES", None)
+        if isinstance(cookies, dict):
+            cookies.pop(jwt_settings.JWT_COOKIE_NAME, None)
+
+    @staticmethod
+    def _revoke_access_token(request):
+        """Revoke the access token the caller presented (OP-3372).
+
+        Deleting the cookie only makes the browser forget the token; a copy of
+        it stayed valid until it expired. The token is recorded server side so
+        jwt_decode_user_key rejects it from now on.
+
+        Only a token that decodes (valid signature, not expired) is recorded:
+        an expired one is already unusable, and an invalid one must not let
+        anyone write to the deny-list.
+        """
+        token = get_credentials(request)
+        if not token:
+            return
+        try:
+            payload = jwt_decode_user_key(token)
+        except Exception as exc:
+            logger.info("No access token to revoke on logout: %s", exc)
+            return
+        try:
+            revoke_token(payload)
+        except Exception as exc:
+            # Logout must still tear down the session and cookies; the failure
+            # is logged loudly since the token then stays usable.
+            logger.error("Could not revoke access token on logout: %s", exc)
 
     @staticmethod
     def _revoke_refresh_token(request):
