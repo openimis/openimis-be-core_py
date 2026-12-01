@@ -49,6 +49,11 @@ class ExportableQueryModel(models.Model):
         if patches is None:
             patches = []
         sql = qs.query.sql_with_params()
+        # OP-3353 / CVE-2026-82491: refuse client-chosen export columns that name a
+        # secret field or follow an unsafe (reverse/m2m/non-forward) relation path
+        # before they reach values_list(). See core.rights_scope.
+        from core.rights_scope import refuse_unsafe_field_paths
+        values = refuse_unsafe_field_paths(qs.model, list(values))
         content = DataFrame.from_records(qs.values_list(*values))
         content.columns = values
         for patch in patches:
