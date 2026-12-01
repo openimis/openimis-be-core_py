@@ -7,7 +7,7 @@ from graphql_jwt.exceptions import JSONWebTokenError
 from graphql_jwt.backends import JSONWebTokenBackend as BaseJSONWebTokenBackend
 from graphql_jwt.shortcuts import get_user_by_token
 from core.apps import CoreConfig
-from core.utils import ImpersonationDenied, handle_impersonation
+from core.utils import ImpersonationDenied, handle_impersonation, is_production_mode
 from django.conf import settings
 from django_ratelimit.core import is_ratelimited
 
@@ -55,9 +55,8 @@ class JWTAuthentication(BaseAuthentication):
         group = settings.RATELIMIT_GROUP
         key = settings.RATELIMIT_KEY
         rate = settings.RATELIMIT_RATE
-        mode = settings.MODE
 
-        if mode == "PROD" and is_ratelimited(
+        if is_production_mode() and is_ratelimited(
             request=request,
             group=group,
             fn=None,
