@@ -8,9 +8,17 @@ The revocation state lives in the user's own ``json_ext``, under
 ``jwt_revocation`` - no table of its own, so no migration::
 
     {"jwt_revocation": {
-        "jti": {"<jti>": <exp>, ...},   # single tokens revoked by logout
-        "revoked_before": <epoch s>,     # every token issued before this
+        "sessions": {"<origIat>": <until>, ...},  # login sessions ended by logout
+        "jti": {"<jti>": <exp>, ...},             # single tokens, when no origIat
+        "revoked_before": <epoch s>,              # every token issued before this
     }}
+
+Logout ends the whole login session, not just the token it was called with.
+The front end refreshes the token every few minutes, and each refresh issues a
+new token while the previous ones stay valid until they expire; all of them
+carry the same ``origIat`` (the time of the login, which graphql_jwt copies on
+refresh). Revoking by ``origIat`` therefore rejects every token of that login,
+including copies of older ones, while the user's other logins keep working.
 
 core.jwt.jwt_decode_user_key - the decode handler for GraphQL, the REST API
 and the refresh mutation alike - already loads the user to find the key the
@@ -60,6 +68,9 @@ def is_token_revoked(payload, i_user):
     if i_user is None:
         return False
     state = _state_of(i_user.json_ext)
+    orig_iat = payload.get("origIat")
+    if orig_iat is not None and str(orig_iat) in (state.get("sessions") or {}):
+        return True
     jti = payload.get("jti")
     if jti and jti in (state.get("jti") or {}):
         return True
@@ -75,6 +86,15 @@ def is_token_revoked(payload, i_user):
 
 
 def _prune(state, now):
+    sessions = {
+        orig_iat: until
+        for orig_iat, until in (state.get("sessions") or {}).items()
+        if isinstance(until, (int, float)) and until >= now
+    }
+    if sessions:
+        state["sessions"] = sessions
+    else:
+        state.pop("sessions", None)
     jtis = {
         jti: exp
         for jti, exp in (state.get("jti") or {}).items()
@@ -127,24 +147,37 @@ def _interactive_user(username):
 
 
 def revoke_token(payload):
-    """Revoke the single token a decoded payload belongs to.
+    """Revoke the login session a decoded payload belongs to.
 
-    Returns False when there is nothing to address it by: no ``jti`` (issued
-    before jti was added to the payload) or no interactive user to record it on.
+    With an ``origIat`` (the default: JWT_ALLOW_REFRESH), every token of that
+    login is revoked - the one presented and all those refreshed before it.
+    Without one, only the token itself, by its ``jti``.
+
+    Returns False when there is nothing to address it by (neither origIat nor
+    jti) or no interactive user to record it on.
     """
+    orig_iat = payload.get("origIat")
     jti = payload.get("jti")
     i_user = _interactive_user(payload.get("username"))
-    if not jti or i_user is None:
+    if (orig_iat is None and not jti) or i_user is None:
         return False
     exp = payload.get("exp") or int(time.time()) + _token_lifetime()
 
     def change(state, now):
+        sessions = dict(state.get("sessions") or {})
         jtis = dict(state.get("jti") or {})
-        jtis[jti] = exp
-        if len(jtis) > MAX_REVOKED_JTIS:
+        if orig_iat is not None:
+            # Refreshing needs a valid token of the session, so once this is
+            # recorded no new token of it can be issued: every one of them was
+            # issued by now, and none outlives a token lifetime from now.
+            sessions[str(orig_iat)] = now + _token_lifetime()
+        else:
+            jtis[jti] = exp
+        if len(sessions) + len(jtis) > MAX_REVOKED_JTIS:
             # See MAX_REVOKED_JTIS: revoke everything issued so far instead.
             state["revoked_before"] = now
-            jtis = {}
+            sessions, jtis = {}, {}
+        state["sessions"] = sessions
         state["jti"] = jtis
 
     _update_state(i_user, change)
@@ -163,7 +196,8 @@ def revoke_user_tokens(username):
 
     def change(state, now):
         state["revoked_before"] = now
-        # Every token revoked one by one so far is covered now.
+        # Every session and token revoked one by one so far is covered now.
+        state.pop("sessions", None)
         state.pop("jti", None)
 
     _update_state(i_user, change)

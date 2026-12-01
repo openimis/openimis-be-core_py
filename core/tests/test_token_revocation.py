@@ -87,13 +87,47 @@ class TokenRevocationTest(TestCase):
         self.assertTrue(response.json()["data"]["logout"]["success"])
         self._assert_rejected(token)
 
-    def test_logout_leaves_other_tokens_of_the_user_working(self):
+    def test_logout_leaves_other_logins_of_the_user_working(self):
         """Logging out on one device does not log the user out everywhere."""
         other = self._token()
+        # A login is identified by origIat, which has one-second resolution.
+        time.sleep(1.1)
         token = self._token()
         self._logout(token)
         self._assert_rejected(token)
         self._assert_accepted(other)
+
+    def _refresh(self, token):
+        response = self.client.post(
+            self.graphql_url,
+            data=json.dumps(
+                {
+                    "query": "mutation($t: String!) { refreshToken(token: $t) { token } }",
+                    "variables": {"t": token},
+                }
+            ),
+            content_type="application/json",
+        )
+        return response.json()["data"]["refreshToken"]["token"]
+
+    def test_logout_revokes_the_tokens_refreshed_before_it(self):
+        """The front end refreshes every few minutes; each refresh leaves the
+        previous token valid. Logging out with the latest one must also reject
+        the earlier ones of the same login, e.g. a copy taken before."""
+        first = self._token()
+        time.sleep(1.1)
+        second = self._refresh(first)
+        time.sleep(1.1)
+        latest = self._refresh(second)
+        self.assertEqual(len({first, second, latest}), 3)
+        for token in (first, second, latest):
+            self._assert_accepted(token)
+
+        self._logout(latest)
+
+        for token in (first, second, latest):
+            self._assert_rejected(token)
+        self.assertEqual(len(self._state()["sessions"]), 1)
 
     def test_revoked_token_cannot_be_refreshed(self):
         token = self._token()
