@@ -22,6 +22,7 @@ from core.gql.enum_values import enum_values
 from graphene.types.generic import GenericScalar
 from graphql_jwt.mutations import JSONWebTokenMutation, mixins
 from graphql_jwt.decorators import login_required
+from graphql_jwt.refresh_token.decorators import ensure_refresh_token
 from graphql_jwt.refresh_token.shortcuts import get_refresh_token
 from graphql_jwt.settings import jwt_settings
 import graphene_django_optimizer as gql_optimizer
@@ -33,6 +34,8 @@ from core.services import (
     change_user_password,
     reset_user_password,
     set_user_password,
+    sign_out_everywhere,
+    open_admin_session,
     user_authentication,
     wait_for_mutation,
 )
@@ -42,6 +45,7 @@ from core import prefix_filterset
 from core.gql import ScopedQuerysetMixin, legacy_row_filters, row_filter_arguments
 from core.models.row_filters import Audits, Validity
 from core.data_masking import anonymize_gql
+from core.auth import revocation
 from django import dispatch
 from django.conf import settings
 from django.contrib.auth import logout as django_logout
@@ -107,6 +111,7 @@ from core.models import (
     UserMutation,
     User,
     InteractiveUser,
+    TechnicalUser,
     Role,
     RoleRight,
     ClaimAdmin,
@@ -2224,15 +2229,17 @@ def check_email_validity(email):
 
 def set_user_deleted(user):
     try:
-        if user.i_user:
-            user.i_user.delete_history()
-        if user.t_user:
-            user.t_user.delete_history()
-        if user.officer:
-            user.officer.delete_history()
-        if user.claim_admin:
-            user.claim_admin.delete_history()
-        user.delete_history()
+        with transaction.atomic():
+            if user.i_user_id:
+                InteractiveUser.locked_from_database(user.i_user_id).delete_history()
+            if user.t_user_id:
+                TechnicalUser.objects.select_for_update().get(pk=user.t_user_id).delete_history()
+            if user.officer:
+                user.officer.delete_history()
+            if user.claim_admin:
+                user.claim_admin.delete_history()
+            user.delete_history()
+            revocation.revoke(user.pk)
         return []
     except Exception as exc:
         logger.debug(exc)
@@ -2326,6 +2333,37 @@ class ChangePasswordMutation(graphene.relay.ClientIDMutation):
             )
 
 
+class SignOutEverywhereMutation(graphene.relay.ClientIDMutation):
+    """End every outstanding session for a user. Either the user does it to
+    themselves, or someone with the rights to update users does it for anyone.
+    """
+
+    class Input:
+        username = graphene.String(
+            required=False,
+            description="By default this operation works on the logged user; "
+            "only administrators can run it on any user",
+        )
+
+    success = graphene.Boolean()
+    error = graphene.String()
+
+    @classmethod
+    def mutate_and_get_payload(cls, root, info, username=None, **input):
+        try:
+            user = info.context.user
+            if type(user) is AnonymousUser or not user.id:
+                raise PermissionDenied(_("mutation.authentication_required"))
+            sign_out_everywhere(user, username_to_sign_out=username)
+            return SignOutEverywhereMutation(success=True)
+        except Exception as exc:
+            logger.exception(exc)
+            return SignOutEverywhereMutation(
+                success=False,
+                error=gettext_lazy("Failed to sign the user out everywhere"),
+            )
+
+
 class ResetPasswordMutation(graphene.relay.ClientIDMutation):
     """
     Recover a user' account using its username or e-mail address.
@@ -2406,7 +2444,34 @@ class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
 
         check_lockout(request)
         info.context.user = user_authentication(request, username, password)
-        return super().mutate(cls, info, **kwargs)
+        result = super().mutate(cls, info, **kwargs)
+        # After the token: a second factor goes ahead of this line, never behind.
+        open_admin_session(request, info.context.user)
+        return result
+
+
+class OpenimisRefresh(graphql_jwt.mutations.Refresh):
+    @classmethod
+    def mutate(cls, root, info, **kwargs):
+        if jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
+            return cls.refresh_saved_token(root, info, **kwargs)
+        with revocation.refresh_context(info.context):
+            return super().mutate(root, info, **kwargs)
+
+    @classmethod
+    @ensure_refresh_token
+    @transaction.atomic
+    def refresh_saved_token(cls, root, info, refresh_token, **kwargs):
+        context = info.context
+        saved_token = get_refresh_token(refresh_token, context)
+        # Serialize rotation with revocation. The parent reloads the token
+        # after the lock, so a token just revoked cannot issue a replacement.
+        revocation.lock_user(saved_token.user_id)
+        with revocation.refresh_context(context, saved_token.created.timestamp()):
+            result = super().mutate(root, info, refresh_token=refresh_token, **kwargs)
+            # Materialize the replacement while the lock is still held.
+            result.refresh_token = str(result.refresh_token)
+            return result
 
 
 class GetCsrfTokenMutation(graphene.Mutation):
@@ -2514,10 +2579,11 @@ class Mutation(graphene.ObjectType):
     change_password = ChangePasswordMutation.Field()
     reset_password = ResetPasswordMutation.Field()
     set_password = SetPasswordMutation.Field()
+    sign_out_everywhere = SignOutEverywhereMutation.Field()
 
     token_auth = OpenimisObtainJSONWebToken.Field()
     verify_token = graphql_jwt.mutations.Verify.Field()
-    refresh_token = graphql_jwt.mutations.Refresh.Field()
+    refresh_token = OpenimisRefresh.Field()
     revoke_token = graphql_jwt.mutations.Revoke.Field()
 
     # Kept for backward compatibility with older front ends. They only clear the

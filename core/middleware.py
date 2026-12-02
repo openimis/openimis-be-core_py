@@ -1,5 +1,6 @@
 import logging
 from django.contrib.auth import authenticate
+from django.contrib.auth.models import AnonymousUser
 from django.utils.timezone import now
 from django_ratelimit.core import is_ratelimited
 from rest_framework.exceptions import JsonResponse
@@ -41,12 +42,7 @@ class ClearUserContextMiddleware:
 
 
 class CustomJSONWebTokenMiddleware(JSONWebTokenMiddleware):
-    """graphql_jwt authenticates only while the context has no user yet.
-
-    Once a user is on the context -- cached per path, or resolved from a Django
-    session -- the parent skips authenticate(), and with it the impersonation
-    handling in core.jwt_authentication.JSONWebTokenBackend. So a request
-    carrying X-Impersonate-User authenticates explicitly instead.
+    """Require a JWT for GraphQL and preserve explicit impersonation.
 
     get_original_user() is the "already applied" marker: ClearUserContextMiddleware
     empties it per request, and handle_impersonation fills it in, so only the
@@ -57,6 +53,13 @@ class CustomJSONWebTokenMiddleware(JSONWebTokenMiddleware):
 
     def resolve(self, next, root, info, **kwargs):
         context = info.context
+        # The Django session is for the admin site. Clear it once before
+        # GraphQL authentication, without discarding the user set by a resolver.
+        if not getattr(context, "_openimis_session_user_cleared", False):
+            context.user = AnonymousUser()
+            # graphql_jwt can also call Django's get_user with argument auth on.
+            context._cached_user = context.user
+            context._openimis_session_user_cleared = True
 
         if (
             impersonation_target_id(context)
