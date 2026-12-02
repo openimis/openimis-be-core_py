@@ -268,6 +268,28 @@ class openIMISGraphQLTestCase(GraphQLTestCase):
         )
         self.assertIn(expected_error, error, error)
 
+    def assert_unauthenticated(self, response):
+        """Asserts a mutation was refused because the caller was anonymous.
+
+        ``OpenIMISMutation`` rejects an anonymous caller *before* writing its
+        MutationLog row -- otherwise an unauthenticated request could make the
+        server persist content it controls and occupy a worker -- so there is no
+        log to read back and the refusal arrives as HTTP 401 carrying the
+        ``UNAUTHENTICATED`` code. Use this rather than ``assert_mutation_error``,
+        which has no log to find.
+
+        Assert on the code, not the message: that goes through gettext, and the
+        en catalogue already rewrites "unauthenticated".
+        """
+        from core.gql_errors import UNAUTHENTICATED
+
+        self.assertEqual(response.status_code, 401, response.content)
+        codes = [
+            (error.get("extensions") or {}).get("code")
+            for error in json.loads(response.content).get("errors", [])
+        ]
+        self.assertIn(UNAUTHENTICATED, codes, response.content)
+
     def assert_mutation_success(self, mutation_uuid, token, internal=True):
         """Asserts the mutation completed successfully."""
         from core.models.base_mutation import MutationLog
@@ -282,6 +304,26 @@ class openIMISGraphQLTestCase(GraphQLTestCase):
         edges = content["data"]["mutationLogs"]["edges"]
         self.assertTrue(edges, f"no mutation log found for {mutation_uuid}")
         return edges[0]["node"]
+
+    def query(self, query, operation_name=None, input_data=None, variables=None, headers=None):
+        """graphene-django 3 passes ``headers`` to Django's ``headers=`` argument
+        (header names, e.g. ``Authorization``), where graphene-django 2 spread them
+        as WSGI environ keys (``HTTP_AUTHORIZATION``). Tests across the modules use
+        the environ form, which Django would turn into ``HTTP_HTTP_AUTHORIZATION``,
+        so both forms are accepted here.
+        """
+        if headers:
+            headers = {
+                (key[5:].replace("_", "-").title() if key.startswith("HTTP_") else key): value
+                for key, value in headers.items()
+            }
+        return super().query(
+            query,
+            operation_name=operation_name,
+            input_data=input_data,
+            variables=variables,
+            headers=headers,
+        )
 
     def send_mutation_raw(self, mutation_raw, token, variables_param=None, follow=True):
         params = {"headers": {"HTTP_AUTHORIZATION": f"Bearer {token}"}}

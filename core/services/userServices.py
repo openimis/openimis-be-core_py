@@ -1,4 +1,5 @@
 import logging
+from time import time
 from gettext import gettext as _
 
 from django.apps import apps
@@ -8,13 +9,15 @@ from django.core.exceptions import ValidationError
 from django.core.mail import send_mail, BadHeaderError
 from django.template import loader
 from django.utils.http import urlencode
-from django.core.cache import cache
+from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
+from core.auth import revocation
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
 from django.contrib.auth import authenticate, login
+from django.db import transaction
 from rest_framework.exceptions import AuthenticationFailed, ParseError
 from django.db.models import Q
 
@@ -77,7 +80,7 @@ def create_or_update_interactive_user(user_id, data, user_maker, connected):
         create_or_update_user_districts(
             i_user, data["districts"], user_maker.id_for_audit
         )
-    cache.delete("cs_InteractiveUserSerializer_" + str(i_user.id))
+    cache_delete("cs_InteractiveUserSerializer_" + str(i_user.id))
     return i_user, created
 
 
@@ -92,9 +95,8 @@ def create_or_update_user_roles(i_user, role_ids, audit_user_id):
         UserRole.objects.create(
             user=i_user, role_id=role_id, audit_user_id=audit_user_id
         )
-    cache.delete("rights_" + str(i_user.id))
-    cache.delete("is_admin_" + str(i_user.id))
-    cache.delete("cs_InteractiveUserSerializer_" + str(i_user.id))
+    invalidate_user_rights(i_user.id)
+    cache_delete("cs_InteractiveUserSerializer_" + str(i_user.id))
 
 
 # TODO move to location module ?
@@ -113,7 +115,7 @@ def create_or_update_user_districts(i_user, district_ids, audit_user_id):
             location_id=district_id,
             defaults={"validity_to": None, "audit_user_id": audit_user_id},
         )
-    cache.delete("q_allowed_locations_" + str(i_user.id))
+    cache_delete("q_allowed_locations_" + str(i_user.id))
 
 
 def create_or_update_officer_villages(officer, village_ids, audit_user_id):
@@ -222,9 +224,16 @@ def create_or_update_claim_admin(user_id, data, audit_user_id, connected):
 
 
 def create_or_update_core_user(
-    user_uuid, username, i_user=None, t_user=None, officer=None, claim_admin=None, user=None, silent=False,
+    user_uuid, username, i_user=None, t_user=None, officer=None, claim_admin=None, silent=False,
     is_superuser=None
 ):
+    """Create or update the core User row that ties the components together.
+
+    It used to take a `user` argument, which callers passed the *acting* user.
+    Every branch below overwrote it before it was read, so it never did
+    anything - and `user.username = username` a few lines down means that if
+    those branches were ever reordered it would have renamed the caller.
+    """
     if user_uuid:
         # This intentionally fails if the provided uuid doesn't exist as we don't want clients to set it
         user = User.objects.get(id=user_uuid)
@@ -254,10 +263,25 @@ def create_or_update_core_user(
     user.save(silent=silent)
     if is_superuser is not None and user.i_user_id:
         # is_superuser feeds InteractiveUser.rights, which is cached per user
-        cache.delete("rights_" + str(user.i_user_id))
-        cache.delete("is_admin_" + str(user.i_user_id))
-        cache.delete("cs_InteractiveUserSerializer_" + str(user.i_user_id))
+        invalidate_user_rights(user.i_user_id)
+        cache_delete("cs_InteractiveUserSerializer_" + str(user.i_user_id))
     return user, created
+
+
+def sign_out_everywhere(logged_user, username_to_sign_out=None):
+    """End every outstanding session for a user by moving their revocation point.
+
+    Defaults to the caller's own account. Naming anyone else requires the right
+    to update users, the same rule change_user_password applies.
+    """
+    if username_to_sign_out and username_to_sign_out != logged_user.username:
+        if not logged_user.has_perms(CoreConfig.gql_mutation_update_users_perms):
+            raise AuthenticationFailed("unauthorized")
+        user = User.objects.get(username=username_to_sign_out)
+    else:
+        user = logged_user
+
+    revocation.revoke(user.pk)
 
 
 def change_user_password(
@@ -274,7 +298,7 @@ def change_user_password(
         )
         if not (
             old_password_match
-            or user_to_update.stored_password == CoreConfig.locked_user_password_hash
+            or getattr(user_to_update, "stored_password", None) == CoreConfig.locked_user_password_hash
         ):
             raise ValidationError(_("core.wrong_old_password"))
 
@@ -306,12 +330,40 @@ def _try_auto_provision(username, password):
     return None
 
 
+@transaction.atomic
+def open_admin_session(request, user):
+    """Open a Django session for a staff user, for the routed admin site.
+
+    Deliberately not called from `user_authentication`: a session opened at
+    password-verification time exists before any second factor has been
+    presented. The caller that completes the login flow opens it instead, so the
+    ordering is a property of the flow rather than of each call site.
+    """
+    if not (getattr(user, "is_staff", False) and hasattr(request, "session")):
+        return False
+    revocation.lock_user(user.pk)
+    cutoff = revocation.user_not_before(user.username)
+    if cutoff is not None and revocation.token_auth_time(request, user.username, time()) <= cutoff:
+        return False
+    backend = next(
+        (
+            b
+            for b in settings.AUTHENTICATION_BACKENDS
+            if b.endswith("ModelBackend")
+        ),
+        settings.AUTHENTICATION_BACKENDS[-1],
+    )
+    login(request, user, backend=backend)
+    return True
+
+
 def user_authentication(request, username, password):
     if not username or not password:
         raise ParseError(_("Missing username or password"))
 
     _clear_jwt_cookies(request)
 
+    started_at = time()
     user = authenticate(request, username=username, password=password)
     if not user and not User.objects.filter(username__iexact=username).exists():
         user = _try_auto_provision(username, password)
@@ -320,17 +372,8 @@ def user_authentication(request, username, password):
         logger.debug(f"Authentication failed for username: {username}")
         raise AuthenticationFailed("INCORRECT_CREDENTIALS")
 
-    if getattr(user, "is_staff", False) and hasattr(request, "session"):
-        from django.conf import settings
-        backend = next(
-            (
-                b
-                for b in settings.AUTHENTICATION_BACKENDS
-                if b.endswith("ModelBackend")
-            ),
-            settings.AUTHENTICATION_BACKENDS[-1],
-        )
-        login(request, user, backend=backend)
+    if request is not None:
+        request._openimis_password_authentication = (user.username, started_at)
     return user
 
 

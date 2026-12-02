@@ -46,8 +46,21 @@ class ExportableQueryModel(models.Model):
     def create_csv_export(
         qs, values, user, column_names=None, patches=None, file_format="csv"
     ):
+        """
+        Export `values` (``__``-separated column paths) of the rows of `qs`.
+
+        The rows are scoped by the caller; the columns are checked here, the one place
+        every export reaches (OP-3353, CVE-2026-82491): a column that is secret, not a
+        forward field path, or crosses a relation to a model `user` has no query right
+        on is dropped (see `core.rights_scope.field_path_refusal`).
+        """
+        from core.rights_scope import authorized_field_paths
+
         if patches is None:
             patches = []
+        if column_names is None:
+            column_names = {}
+        values = authorized_field_paths(user, qs.model, list(values))
         sql = qs.query.sql_with_params()
         content = DataFrame.from_records(qs.values_list(*values))
         content.columns = values
@@ -103,6 +116,16 @@ class MutationLog(UUIDModel, ExtendableModel):
         managed = True
         db_table = "core_Mutation_Log"
 
+    def _secret_free_fields(self):
+        from core.mutation_log_secrets import scrub_json_text
+
+        fields = {}
+        for name in ("json_content", "client_mutation_details"):
+            scrubbed = scrub_json_text(getattr(self, name, None))
+            if scrubbed is not None:
+                fields[name] = scrubbed
+        return fields
+
     def mark_as_successful(self):
         """
         Do not alter the mutation_log and then save it as it might override changes from another process. This
@@ -112,7 +135,7 @@ class MutationLog(UUIDModel, ExtendableModel):
         affected_rows = (
             MutationLog.objects.filter(id=self.id)
             .filter(status=MutationLog.RECEIVED)
-            .update(status=MutationLog.SUCCESS)
+            .update(status=MutationLog.SUCCESS, **self._secret_free_fields())
         )
         self.refresh_from_db()
         return affected_rows > 0
@@ -123,7 +146,7 @@ class MutationLog(UUIDModel, ExtendableModel):
         This method will force the status to ERROR and set its error accordingly.
         """
         MutationLog.objects.filter(id=self.id).update(
-            status=MutationLog.ERROR, error=error
+            status=MutationLog.ERROR, error=error, **self._secret_free_fields()
         )
         self.refresh_from_db()
 

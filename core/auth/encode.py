@@ -1,12 +1,11 @@
 """Issuing tokens with the deployment keypair."""
 
 import uuid
-from calendar import timegm
-from datetime import datetime
+from time import time
 
 import jwt
 
-from core.auth import keys
+from core.auth import keys, revocation
 
 
 def encode(payload, context=None):
@@ -21,10 +20,11 @@ def encode(payload, context=None):
         raise ValueError("JWT_SIGNING_KEY is not set")
     private_key, kid = provisioned
 
-    now = timegm(datetime.utcnow().utctimetuple())
+    now = time()
     payload["jti"] = str(uuid.uuid4())
-    payload["nbf"] = now
-    payload["iat"] = now
+    payload["nbf"] = int(now)
+    payload["iat"] = int(now)
+    payload["auth_time"] = revocation.token_auth_time(context, payload["username"], now)
 
     return jwt.encode(
         payload, private_key, algorithm=keys.algorithm(), headers={"kid": kid}
