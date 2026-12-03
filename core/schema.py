@@ -6,6 +6,7 @@ import sys
 import uuid
 
 import graphene
+from jwt import InvalidTokenError
 from django.utils.translation import gettext as _
 from copy import copy
 from datetime import datetime as py_datetime
@@ -22,8 +23,11 @@ from core.gql.enum_values import enum_values
 from graphene.types.generic import GenericScalar
 from graphql_jwt.mutations import JSONWebTokenMutation, mixins
 from graphql_jwt.decorators import login_required
+from graphql_jwt.refresh_token.decorators import ensure_refresh_token
 from graphql_jwt.refresh_token.shortcuts import get_refresh_token
 from graphql_jwt.settings import jwt_settings
+from graphql_jwt import exceptions as jwt_exceptions
+from graphql_jwt.utils import get_credentials, get_payload
 import graphene_django_optimizer as gql_optimizer
 from core.services import (
     create_or_update_interactive_user,
@@ -33,7 +37,8 @@ from core.services import (
     change_user_password,
     reset_user_password,
     set_user_password,
-    user_authentication,
+    sign_out_everywhere,
+    open_admin_session,
     wait_for_mutation,
 )
 from core.mutation_log_secrets import contains_secret, scrub_secrets
@@ -42,6 +47,8 @@ from core import prefix_filterset
 from core.gql import ScopedQuerysetMixin, legacy_row_filters, row_filter_arguments
 from core.models.row_filters import Audits, Validity
 from core.data_masking import anonymize_gql
+from core.auth import recovery, revocation
+from core.auth.login import SecondFactorError, authenticate_login
 from django import dispatch
 from django.conf import settings
 from django.contrib.auth import logout as django_logout
@@ -55,7 +62,7 @@ from core.gql_errors import (
     safe_error_message,
 )
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import IntegrityError, transaction, models
+from django.db import DatabaseError, IntegrityError, transaction, models
 from django.db.models import Q, Count
 from django.db.models.expressions import RawSQL
 from django.http import HttpRequest
@@ -107,6 +114,7 @@ from core.models import (
     UserMutation,
     User,
     InteractiveUser,
+    TechnicalUser,
     Role,
     RoleRight,
     ClaimAdmin,
@@ -2224,15 +2232,17 @@ def check_email_validity(email):
 
 def set_user_deleted(user):
     try:
-        if user.i_user:
-            user.i_user.delete_history()
-        if user.t_user:
-            user.t_user.delete_history()
-        if user.officer:
-            user.officer.delete_history()
-        if user.claim_admin:
-            user.claim_admin.delete_history()
-        user.delete_history()
+        with transaction.atomic():
+            if user.i_user_id:
+                InteractiveUser.locked_from_database(user.i_user_id).delete_history()
+            if user.t_user_id:
+                TechnicalUser.objects.select_for_update().get(pk=user.t_user_id).delete_history()
+            if user.officer:
+                user.officer.delete_history()
+            if user.claim_admin:
+                user.claim_admin.delete_history()
+            user.delete_history()
+            revocation.revoke(user.pk)
         return []
     except Exception as exc:
         logger.debug(exc)
@@ -2326,6 +2336,119 @@ class ChangePasswordMutation(graphene.relay.ClientIDMutation):
             )
 
 
+class SignOutEverywhereMutation(graphene.relay.ClientIDMutation):
+    """End every outstanding session for a user. Either the user does it to
+    themselves, or someone with the rights to update users does it for anyone.
+    """
+
+    class Input:
+        username = graphene.String(
+            required=False,
+            description="By default this operation works on the logged user; "
+            "only administrators can run it on any user",
+        )
+
+    success = graphene.Boolean()
+    error = graphene.String()
+
+    @classmethod
+    def mutate_and_get_payload(cls, root, info, username=None, **input):
+        try:
+            user = info.context.user
+            if type(user) is AnonymousUser or not user.id:
+                raise PermissionDenied(_("mutation.authentication_required"))
+            sign_out_everywhere(user, username_to_sign_out=username)
+            return SignOutEverywhereMutation(success=True)
+        except Exception as exc:
+            logger.exception(exc)
+            return SignOutEverywhereMutation(
+                success=False,
+                error=gettext_lazy("Failed to sign the user out everywhere"),
+            )
+
+
+class ResetUserSecondFactorMutation(OpenIMISMutation):
+    """Remove every second-factor device a user has and end their sessions.
+
+    An OpenIMISMutation because this one has to leave a record: the base class
+    writes a mutation log for authenticated attempts, including permission
+    refusals. The class name carries
+    "User" and the input is named uuid because that pair is what links the row
+    to the account it was about.
+    """
+
+    _mutation_module = "core"
+    _mutation_class = "ResetUserSecondFactorMutation"
+
+    class Input(OpenIMISMutation.Input):
+        uuid = graphene.String(
+            required=True, description="The user whose second factor is reset"
+        )
+
+    @classmethod
+    def async_mutate(cls, user, **data):
+        try:
+            if type(user) is AnonymousUser or not user.id:
+                raise PermissionDenied(_("mutation.authentication_required"))
+            recovery.reset_second_factor(user, data["uuid"])
+            return None
+        except Exception as exc:
+            return [
+                {
+                    "message": "core.mutation.failed_to_reset_second_factor",
+                    "detail": str(exc),
+                }
+            ]
+
+
+class IssueRecoveryCodesMutation(graphene.relay.ClientIDMutation):
+    """Hand the signed-in user a fresh set of recovery codes, once.
+
+    Deliberately not an OpenIMISMutation: that base returns only the id of a
+    log row, and these codes have to reach the client - while the log row
+    keeps the mutation's input and result, which is the last place a spare
+    set of credentials should be written. A current code is the price, so a
+    stolen session cannot mint its own way around the factor it got past.
+    """
+
+    class Input:
+        otp = graphene.String(
+            required=True, description="A current code from any confirmed device"
+        )
+        otp_device = graphene.String(
+            required=False,
+            description="A device persistent_id to try instead of all of them",
+        )
+
+    codes = graphene.List(graphene.String)
+    success = graphene.Boolean()
+    error = graphene.String()
+    locked_until = graphene.String()
+
+    @classmethod
+    def mutate_and_get_payload(cls, root, info, otp, otp_device=None, **input):
+        user = info.context.user
+        if type(user) is AnonymousUser or not user.id:
+            raise PermissionDenied(_("mutation.authentication_required"))
+        try:
+            codes = recovery.reissue_recovery_codes(user, otp, otp_device)
+            return IssueRecoveryCodesMutation(success=True, codes=codes)
+        except SecondFactorError as exc:
+            # lockedUntil rides along when the devices are backing off, the
+            # way tokenAuth reports it, so a client knows to wait rather than
+            # reading a back-off as a wrong code.
+            return IssueRecoveryCodesMutation(
+                success=False,
+                error=exc.code,
+                locked_until=exc.extensions.get("lockedUntil"),
+            )
+        except Exception as exc:
+            logger.exception(exc)
+            return IssueRecoveryCodesMutation(
+                success=False, error=gettext_lazy("Failed to issue recovery codes")
+            )
+
+
 class ResetPasswordMutation(graphene.relay.ClientIDMutation):
     """
     Recover a user' account using its username or e-mail address.
@@ -2397,6 +2520,20 @@ class SetPasswordMutation(graphene.relay.ClientIDMutation):
 class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
     """Obtain JSON Web Token mutation, with auto-provisioning from tblUsers"""
 
+    class Arguments:
+        # Both optional. A client that knows nothing about a second factor
+        # sends neither; one refused with SECOND_FACTOR_REQUIRED resubmits
+        # the same call with otp. otp_device names the device a code was sent
+        # to, for channels that send one first; unset means any device.
+        otp = graphene.String(
+            description=gettext_lazy("Second-factor code from any confirmed device")
+        )
+        otp_device = graphene.String(
+            description=gettext_lazy(
+                "Device the code is for (a persistent id); unset tries all of them"
+            )
+        )
+
     @classmethod
     def mutate(cls, root, info, **kwargs):
 
@@ -2405,8 +2542,48 @@ class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
         request = info.context
 
         check_lockout(request)
-        info.context.user = user_authentication(request, username, password)
-        return super().mutate(cls, info, **kwargs)
+        # Password and second factor both pass in here, ahead of the token
+        # super().mutate mints and of the session opened below.
+        info.context.user = authenticate_login(
+            request,
+            username,
+            password,
+            otp=kwargs.get("otp"),
+            otp_device=kwargs.get("otp_device"),
+        )
+        result = super().mutate(cls, info, **kwargs)
+        if jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
+            revocation.bind_saved_refresh(result)
+        open_admin_session(request, info.context.user)
+        return result
+
+
+class OpenimisRefresh(graphql_jwt.mutations.Refresh):
+    @classmethod
+    def mutate(cls, root, info, **kwargs):
+        if jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
+            return cls.refresh_saved_token(root, info, **kwargs)
+        with revocation.refresh_context(info.context):
+            return super().mutate(root, info, **kwargs)
+
+    @classmethod
+    @ensure_refresh_token
+    @transaction.atomic
+    def refresh_saved_token(cls, root, info, refresh_token, **kwargs):
+        context = info.context
+        saved_token = get_refresh_token(refresh_token, context)
+        # Serialize rotation with revocation. The parent reloads the token
+        # after the lock, so a token just revoked cannot issue a replacement.
+        revocation.lock_user(saved_token.user_id)
+        session, issued_at = revocation.saved_refresh_login(refresh_token, saved_token)
+        try:
+            revocation.assert_saved_refresh_current(saved_token.user, issued_at, session)
+        except InvalidTokenError as exc:
+            raise jwt_exceptions.JSONWebTokenError(_("Invalid token")) from exc
+        with revocation.refresh_context(context, issued_at, session):
+            result = super().mutate(root, info, refresh_token=refresh_token, **kwargs)
+            revocation.bind_saved_refresh(result)
+            return result
 
 
 class GetCsrfTokenMutation(graphene.Mutation):
@@ -2449,32 +2626,66 @@ class LogoutMutation(graphene.Mutation):
     def mutate(cls, root, info):
         request = info.context
 
-        cls._revoke_refresh_token(request)
-        cls._flush_django_session(request)
-        cls._delete_auth_cookies(request)
+        success = True
+        try:
+            cls._revoke_access_token(request)
+            cls._revoke_refresh_token(request)
+        except DatabaseError:
+            logger.exception("Could not revoke credentials on logout")
+            success = False
+        finally:
+            cls._flush_django_session(request)
+            cls._delete_auth_cookies(request)
+            cls._forget_presented_credentials(request)
 
-        return cls(success=True)
+        return cls(success=success)
 
     @staticmethod
-    def _revoke_refresh_token(request):
-        """Revoke the presented refresh token when it is stored server side.
+    def _forget_presented_credentials(request):
+        """Stop the rest of this request from authenticating with the revoked token.
 
-        No-op under the default sliding refresh tokens (JWT_LONG_RUNNING_REFRESH_TOKEN
-        off), which carry no server-side record to revoke.
+        graphql_jwt's middleware authenticates again for every field it
+        resolves while the user is anonymous, which django_logout just made
+        them. Unless LogoutMutation is in JWT_ALLOW_ANY_CLASSES, resolving
+        ``success`` would present the token revoked above and turn a
+        successful logout into "Invalid token".
         """
+        request.META.pop(jwt_settings.JWT_AUTH_HEADER_NAME, None)
+        cookies = getattr(request, "COOKIES", None)
+        if isinstance(cookies, dict):
+            cookies.pop(jwt_settings.JWT_COOKIE_NAME, None)
+
+    @staticmethod
+    def _revoke_access_token(request):
+        token = get_credentials(request)
+        if not token:
+            return
+        try:
+            payload = get_payload(token)
+        except jwt_exceptions.JSONWebTokenError:
+            return
+        session = revocation.login_id(payload)
+        if session is None:
+            return
+        user_id = User.objects.all().filter(username=payload["username"]).values_list("pk", flat=True).first()
+        if user_id is not None:
+            revocation.revoke_login(user_id, session, payload["exp"])
+
+    @staticmethod
+    @transaction.atomic
+    def _revoke_refresh_token(request):
         if not jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
             return
-
         token = request.COOKIES.get(jwt_settings.JWT_REFRESH_TOKEN_COOKIE_NAME)
         if not token:
             return
-
         try:
-            get_refresh_token(token, request).revoke(request)
-        except Exception as exc:
-            # An unknown, already revoked or malformed token is not a reason to
-            # fail the logout: the rest of the teardown still has to happen.
-            logger.info("Could not revoke refresh token on logout: %s", exc)
+            saved_token = get_refresh_token(token, request)
+        except jwt_exceptions.JSONWebTokenError:
+            return
+        session, _ = revocation.saved_refresh_login(token, saved_token)
+        revocation.revoke_login(saved_token.user_id, session)
+        saved_token.revoke(request)
 
     @staticmethod
     def _flush_django_session(request):
@@ -2514,10 +2725,13 @@ class Mutation(graphene.ObjectType):
     change_password = ChangePasswordMutation.Field()
     reset_password = ResetPasswordMutation.Field()
     set_password = SetPasswordMutation.Field()
+    sign_out_everywhere = SignOutEverywhereMutation.Field()
+    reset_user_second_factor = ResetUserSecondFactorMutation.Field()
+    issue_recovery_codes = IssueRecoveryCodesMutation.Field()
 
     token_auth = OpenimisObtainJSONWebToken.Field()
     verify_token = graphql_jwt.mutations.Verify.Field()
-    refresh_token = graphql_jwt.mutations.Refresh.Field()
+    refresh_token = OpenimisRefresh.Field()
     revoke_token = graphql_jwt.mutations.Revoke.Field()
 
     # Kept for backward compatibility with older front ends. They only clear the

@@ -12,10 +12,12 @@ from core.models.openimis_graphql_test_case import (
     openIMISGraphQLTestCase,
     BaseTestContext,
 )
+from core.models.user import TokenRevocation
 from core.test_helpers import create_test_interactive_user
 from core.utils import get_cache_key
 
 USER_TABLES = ("core_User", "tblUsers")
+REVOCATION_TABLE = TokenRevocation._meta.db_table
 
 
 class UserCacheTestCase(openIMISGraphQLTestCase):
@@ -43,12 +45,12 @@ class UserCacheTestCase(openIMISGraphQLTestCase):
         cache.clear()
 
     def _get_current_user(self, token):
-        """Return (response, number of queries against the user tables)."""
+        """Return the response and the tables queried during authentication."""
         seen = []
 
         def tracer(execute, sql, params, many, context):
             match = re.search(r'FROM "([^"]+)"', sql)
-            if match and match.group(1) in USER_TABLES:
+            if match and match.group(1) in (*USER_TABLES, REVOCATION_TABLE):
                 seen.append(match.group(1))
             return execute(sql, params, many, context)
 
@@ -57,7 +59,7 @@ class UserCacheTestCase(openIMISGraphQLTestCase):
                 "/api/core/users/current_user/",
                 HTTP_AUTHORIZATION=f"Bearer {token}",
             )
-        return response, len(seen)
+        return response, seen
 
     def test_username_alias_is_written_to_the_cache(self):
         # update_cache() reads UNIQUE_FIELDS off the instance; without it on the
@@ -66,12 +68,12 @@ class UserCacheTestCase(openIMISGraphQLTestCase):
         alias = cache.get(get_cache_key(User, self.user.username))
         self.assertIsNotNone(alias, "no cache alias written for the username")
 
-    def test_repeated_authentication_stops_querying_the_user_tables(self):
+    def test_repeated_authentication_only_queries_revocation_state(self):
         token = BaseTestContext(user=self.user).get_jwt()
 
         first, first_queries = self._get_current_user(token)
         self.assertEqual(first.status_code, 200)
-        self.assertGreater(first_queries, 0, "the cold request should hit the database")
+        self.assertGreater(len(first_queries), 1, "the cold request should hit the database")
 
         # a couple of requests to let both the alias and the FK settle
         self._get_current_user(token)
@@ -79,15 +81,16 @@ class UserCacheTestCase(openIMISGraphQLTestCase):
 
         self.assertEqual(warm.status_code, 200)
         self.assertEqual(
-            warm_queries, 0, "a warm authentication must not query the user tables"
+            warm_queries,
+            [REVOCATION_TABLE],
         )
         self.assertEqual(
             warm.json(), first.json(), "cached payload differs from the cold one"
         )
 
     def test_cached_interactive_user_keeps_the_fields_auth_depends_on(self):
-        # jwt_decode_user_key reads i_user.private_key to verify the signature,
-        # so the cached instance has to carry it
+        # check_password salts with i_user.private_key, so the cached instance
+        # has to carry it
         i_user = self.user.i_user
         i_user.private_key = "a-private-signing-key"
         i_user.save()

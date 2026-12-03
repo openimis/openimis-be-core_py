@@ -46,6 +46,7 @@ DJANGO_PERMS = {
         "create": ("core.add_user", 121702),
         "update": ("core.change_user", 121703),
         "delete": ("core.delete_user", 121704),
+        "resetSecondFactor": ("core.reset_user_second_factor", 121705),
     },
     "role": {
         "query": ("core.view_role", 122001),
@@ -95,6 +96,7 @@ _PERM_CFG = {
     "gql_mutation_create_users_perms": ("user", "create"),
     "gql_mutation_update_users_perms": ("user", "update"),
     "gql_mutation_delete_users_perms": ("user", "delete"),
+    "gql_mutation_reset_second_factor_perms": ("user", "resetSecondFactor"),
     "gql_query_roles_perms": ("role", "query"),
     "gql_mutation_create_roles_perms": ("role", "create"),
     "gql_mutation_update_roles_perms": ("role", "update"),
@@ -146,6 +148,13 @@ DEFAULT_CFG = {
     "secondary_calendar": None,
     "locked_user_password_hash": "locked",
     "csrf_protect_login": True,
+    # Who must present a second factor beyond the users who enrolled one:
+    # "optional" nobody, "per_role" the roles below plus the accounts that skip
+    # right checks or reach the Django admin, "mandatory" every interactive
+    # user. Read by core.auth.policy; a saved configuration naming a role that
+    # does not exist is refused rather than silently exempting everyone in it.
+    "second_factor_policy": "optional",
+    "second_factor_mandatory_roles": [],
 }
 
 
@@ -174,6 +183,7 @@ class CoreConfig(AppConfig):
     gql_mutation_create_users_perms = RIGHTS.perms("user", "create")
     gql_mutation_update_users_perms = RIGHTS.perms("user", "update")
     gql_mutation_delete_users_perms = RIGHTS.perms("user", "delete")
+    gql_mutation_reset_second_factor_perms = RIGHTS.perms("user", "resetSecondFactor")
     gql_query_enrolment_officers_perms = RIGHTS.perms("enrolmentOfficer", "query")
     gql_mutation_create_enrolment_officers_perms = RIGHTS.perms("enrolmentOfficer", "create")
     gql_mutation_update_enrolment_officers_perms = RIGHTS.perms("enrolmentOfficer", "update")
@@ -204,6 +214,9 @@ class CoreConfig(AppConfig):
     gql_query_enable_viewing_masked_data_perms = RIGHTS.perms("maskedData", "query")
     gql_query_scheduled_jobs_perms = RIGHTS.perms("scheduledJob", "query")
     csrf_protect_login = None
+
+    second_factor_policy = None
+    second_factor_mandatory_roles = []
 
     def _import_module(self, cfg, k):
         logger.info("import %s.%s" % (cfg["%s_module" % k], cfg["%s_package" % k]))
@@ -333,6 +346,10 @@ class CoreConfig(AppConfig):
 
         from .models import ModuleConfiguration
 
+        # Imported for the side effect: @register runs at import time, and this
+        # is the first point at which the app registry is populated.
+        from core.auth import checks  # noqa: F401
+
         self._register_management_commands()
         cfg = ModuleConfiguration.get_or_default(MODULE_NAME, DEFAULT_CFG)
         self._configure_calendar(cfg)
@@ -346,6 +363,13 @@ class CoreConfig(AppConfig):
         from core.rights_sync import install as install_rights_sync
         install_rights_sync(self)
         self._install_task_boundaries()
+
+        from core.auth import policy
+        from core.module_config_registry import register_reloader, register_validator
+
+        policy.load()
+        register_validator(MODULE_NAME, policy.validate_configuration)
+        register_reloader(MODULE_NAME, policy.reload_configuration)
 
         CoreConfig.password_reset_template = cfg["password_reset_template"]
         CoreConfig.locked_user_password_hash = cfg["locked_user_password_hash"]

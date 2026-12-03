@@ -118,16 +118,21 @@ class LogoutRefreshTokenRevocationTest(TestCase):
     def test_long_running_refresh_token_is_revoked(self):
         with patch.object(
             jwt_settings, "JWT_LONG_RUNNING_REFRESH_TOKEN", True
-        ), patch("core.schema.get_refresh_token") as get_refresh_token:
+        ), patch("core.schema.get_refresh_token") as get_refresh_token, patch(
+            "core.schema.revocation.saved_refresh_login", return_value=("login-id", 1)
+        ), patch("core.schema.revocation.revoke_login") as revoke_login:
             self.mutation._revoke_refresh_token(self.request)
 
         get_refresh_token.assert_called_once_with("a-token", self.request)
+        revoke_login.assert_called_once_with(get_refresh_token.return_value.user_id, "login-id")
         get_refresh_token.return_value.revoke.assert_called_once_with(self.request)
 
     def test_an_unusable_refresh_token_does_not_break_the_logout(self):
+        from graphql_jwt.exceptions import JSONWebTokenError
+
         with patch.object(
             jwt_settings, "JWT_LONG_RUNNING_REFRESH_TOKEN", True
         ), patch(
-            "core.schema.get_refresh_token", side_effect=Exception("invalid")
+            "core.schema.get_refresh_token", side_effect=JSONWebTokenError("invalid")
         ):
             self.mutation._revoke_refresh_token(self.request)
