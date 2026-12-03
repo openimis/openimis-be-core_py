@@ -41,6 +41,157 @@ None
 * deleteRole
 * duplicateRole
 
+## Login and the second factor
+
+`tokenAuth(username, password, otp, otpDevice)` is the login. `otp` and
+`otpDevice` are optional; a client that knows nothing about a second factor is
+unchanged.
+
+| Client sends | User has a confirmed second-factor device | Result |
+|---|---|---|
+| `username`, `password` | no | token |
+| `username`, `password` | yes | `errors[0].message` = `SECOND_FACTOR_REQUIRED`, `data.tokenAuth` null |
+| `username`, `password` | no, **and the policy binds the user** | `errors[0].message` = `SECOND_FACTOR_ENROLMENT_REQUIRED`, `data.tokenAuth` null |
+| + `otp` | yes | token - the code is tried against every confirmed device |
+| + `otp`, `otpDevice` | yes | token - tried against that device only |
+| + wrong `otp` | yes | `INVALID_SECOND_FACTOR` |
+| + `otp`, device backing off | yes | `SECOND_FACTOR_THROTTLED`, `errors[0].extensions.lockedUntil` (ISO-8601) |
+
+All four are returned with HTTP 200, the way `INCORRECT_CREDENTIALS` is, and
+repeated in `errors[0].extensions.code`. A rejected code counts as a failed
+login for the `axes` lockout, so the limit configured with
+`LOGIN_LOCKOUT_FAILURE_LIMIT` covers the whole login.
+
+`otpDevice` is a django-otp `persistent_id` (`otp_totp.totpdevice/3`). It is
+re-checked against the user server-side; a device that is not theirs reads as
+`INVALID_SECOND_FACTOR`.
+
+Whether a login needs a second factor is decided by `core.auth.login.mfa_required`,
+in one place, from two things: a user who has enrolled a confirmed device must use
+it, whatever the policy says, and the deployment's policy may bind users who have
+not enrolled. A bound user with no device is refused with
+`SECOND_FACTOR_ENROLMENT_REQUIRED` and has to enrol before they can log in.
+
+Enrolling a device binds the next login, not the sessions already open: a token
+issued on the password alone before the enrolment stays valid until it expires.
+To end those too, sign the account out everywhere (`signOutEverywhere`).
+
+The same flow serves the REST login `POST /api/api_fhir_r4/login/`: `otp` and
+`otp_device` in the JSON body, the same four codes as `{"detail": <code>}`
+with HTTP 401, `locked_until` alongside when throttled.
+
+### Configuring who must use a second factor
+
+Two keys in the `core` module configuration (`core_ModuleConfiguration`,
+`module = "core"`, `layer = "be"`), over these defaults:
+
+```json
+{
+  "second_factor_policy": "optional",
+  "second_factor_mandatory_roles": []
+}
+```
+
+| `second_factor_policy` | binds |
+|---|---|
+| `optional` | only users who enrolled a device (the default: nothing changes for existing deployments) |
+| `per_role` | users holding a role named in `second_factor_mandatory_roles`, plus every superuser, every holder of the IMIS Administrator role, and every account that can open the Django admin |
+| `mandatory` | every interactive user, plus every account that can open the Django admin |
+
+A technical user - the kind of account an integration authenticates with - is
+outside every policy as long as it is not privileged: no staff flag, no
+superuser flag on its user row. Such an account has no admin access and no
+rights of its own, and it is why HTTP Basic stays enabled at all. A technical
+user that is privileged is a different thing: it opens the Django admin like any
+administrator, so a policy binds it, and it then has to log in through the token
+flow with a code like anyone else. Ticking `is_superuser` when editing a
+technical user in the Django admin also makes it staff, so that is the form a
+privileged technical account normally takes.
+
+The row is validated when saved: an unknown policy value, or a role name that
+matches no existing role, is refused rather than silently exempting anyone. A
+change saved from inside the application - the Django admin, a mutation -
+applies without a restart in the process that saved it. Other worker processes
+of a multi-process server, and a change made by direct SQL or from a separate
+`manage.py shell`, pick it up only when they restart. If the configuration
+cannot be read, that process refuses the logins of users without a device
+(integration accounts aside) until a later read succeeds; it never falls back
+to `optional`.
+
+**Renaming a role that the mandate names takes those users out of it.** The
+mandate matches on the role's name, and renaming a role keeps its id and moves
+only its name, so a name that was valid when it was configured can stop
+matching later. Nothing detects that at the moment it happens: the users the
+entry covered simply stop being required to use a second factor. A startup
+check (`core.auth.W002`) reports any configured name that no longer resolves, so
+the next restart says so - but if you rename a role, update this configuration
+in the same change. **Turn on `per_role` or
+`mandatory` only after the users it binds have enrolled** - a bound user with no
+device cannot log in, and enrolment currently needs a login.
+
+Delegating the requirement to an identity provider later is a change to
+`mfa_required` alone; nothing else decides.
+
+### Recovery codes and resetting a user's second factor
+
+Two mutations, for two situations.
+
+**The user still has a device and wants new recovery codes.**
+
+    mutation { issueRecoveryCodes(input: {otp: "123456", clientMutationId: "x"}) { codes success error lockedUntil } }
+
+`otp` is a current code from any confirmed device, a recovery code included.
+`codes` is the new set of ten, returned once and never again; the previous set
+is gone. On failure `success` is false and `error` is the code `tokenAuth`
+would have given: `SECOND_FACTOR_ENROLMENT_REQUIRED` (no confirmed device),
+`SECOND_FACTOR_REQUIRED` (no code sent), `INVALID_SECOND_FACTOR`,
+`SECOND_FACTOR_THROTTLED`, which carries `lockedUntil` (ISO-8601) alongside.
+This is not a login, so a wrong code here does not count towards the `axes`
+lockout; django-otp's per-device back-off is what slows it down.
+
+**The user has lost every device.** An administrator resets them:
+
+    mutation { resetUserSecondFactor(input: {uuid: "<core_User id>", clientMutationId: "x"}) { internalId } }
+
+Every device of every class is removed and the user's sessions are ended
+through the same not-before a password change moves, in one transaction. It
+needs the right `121705` (`gql_mutation_reset_second_factor_perms`), which
+superusers and the IMIS Administrator role hold implicitly; it is deliberately
+not the update-users right, since getting past a second factor is the one
+thing a password reset cannot do. Every attempt, granted or refused, is a row
+in `core_Mutation_Log` with the caller, the target's uuid and the outcome,
+linked to the user through `core_UserMutation`. A technical user cannot be
+reset this way: they have no not-before to move, so their sessions could not
+be ended and the request is refused rather than half-honoured.
+
+After a reset the user is unenrolled. Under the default `optional` policy they
+log in on the password alone; under `per_role` or `mandatory` they are refused
+with `SECOND_FACTOR_ENROLMENT_REQUIRED` until they enrol again, and enrolment
+currently needs a login. `users { hasSecondFactor }` says whether a user has
+anything to reset.
+
+The django-otp device models are not exposed on the Django admin. Removing a
+device there would need no right of its own, write no record, and leave every
+session the lost device opened still running.
+
+### Adding a channel that sends the code (SMS, WhatsApp, email)
+
+Nothing above changes. A server-sent code is a django-otp `SideChannelDevice`
+whose `generate_challenge()` delivers it (`otp_email.EmailDevice` is one that
+ships with the library). To add such a channel:
+
+1. install the device class;
+2. add one mutation, `requestSecondFactorCode(username, password, otpDevice)`,
+   that verifies the password, checks the device is the user's, and calls
+   `device.generate_challenge()`;
+3. the client then calls `tokenAuth` with `otp` and the same `otpDevice`.
+
+If the client needs to know which devices the user has in order to pick one,
+that list belongs in the `extensions` of `SECOND_FACTOR_REQUIRED`.
+
+Enrolment - `core.auth.devices.enrol_totp`, `confirm_totp`,
+`issue_recovery_codes` - has no GraphQL surface yet.
+
 ## Generic features
 
 ### Calendars
@@ -512,6 +663,7 @@ This will make the data appear in the masked way again.
 * gql_mutation_update_roles_perms: required rights to call updateRole  GraphQL Mutation (default: ["122003"])
 * gql_mutation_delete_roles_perms: required rights to call deleteRole GraphQL Mutation (default: ["152104"])
 * gql_mutation_duplicate_roles_perms: required rights to call duplicateRole GraphQL Mutation (default: ["152105"])
+* gql_mutation_reset_second_factor_perms: required rights to call resetUserSecondFactor GraphQL Mutation (default: ["121705"])
 
 ## openIMIS Modules Dependencies
 N.A.

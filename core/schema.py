@@ -39,7 +39,6 @@ from core.services import (
     set_user_password,
     sign_out_everywhere,
     open_admin_session,
-    user_authentication,
     wait_for_mutation,
 )
 from core.mutation_log_secrets import contains_secret, scrub_secrets
@@ -48,7 +47,8 @@ from core import prefix_filterset
 from core.gql import ScopedQuerysetMixin, legacy_row_filters, row_filter_arguments
 from core.models.row_filters import Audits, Validity
 from core.data_masking import anonymize_gql
-from core.auth import revocation
+from core.auth import recovery, revocation
+from core.auth.login import SecondFactorError, authenticate_login
 from django import dispatch
 from django.conf import settings
 from django.contrib.auth import logout as django_logout
@@ -2367,6 +2367,88 @@ class SignOutEverywhereMutation(graphene.relay.ClientIDMutation):
             )
 
 
+class ResetUserSecondFactorMutation(OpenIMISMutation):
+    """Remove every second-factor device a user has and end their sessions.
+
+    An OpenIMISMutation because this one has to leave a record: the base class
+    writes a mutation log row before anything runs and marks its outcome, so a
+    refused attempt is as visible as a granted one. The class name carries
+    "User" and the input is named uuid because that pair is what links the row
+    to the account it was about.
+    """
+
+    _mutation_module = "core"
+    _mutation_class = "ResetUserSecondFactorMutation"
+
+    class Input(OpenIMISMutation.Input):
+        uuid = graphene.String(
+            required=True, description="The user whose second factor is reset"
+        )
+
+    @classmethod
+    def async_mutate(cls, user, **data):
+        try:
+            if type(user) is AnonymousUser or not user.id:
+                raise PermissionDenied(_("mutation.authentication_required"))
+            recovery.reset_second_factor(user, data["uuid"])
+            return None
+        except Exception as exc:
+            return [
+                {
+                    "message": "core.mutation.failed_to_reset_second_factor",
+                    "detail": str(exc),
+                }
+            ]
+
+
+class IssueRecoveryCodesMutation(graphene.relay.ClientIDMutation):
+    """Hand the signed-in user a fresh set of recovery codes, once.
+
+    Deliberately not an OpenIMISMutation: that base returns only the id of a
+    log row, and these codes have to reach the client - while the log row
+    keeps the mutation's input and result, which is the last place a spare
+    set of credentials should be written. A current code is the price, so a
+    stolen session cannot mint its own way around the factor it got past.
+    """
+
+    class Input:
+        otp = graphene.String(
+            required=True, description="A current code from any confirmed device"
+        )
+        otp_device = graphene.String(
+            required=False,
+            description="A device persistent_id to try instead of all of them",
+        )
+
+    codes = graphene.List(graphene.String)
+    success = graphene.Boolean()
+    error = graphene.String()
+    locked_until = graphene.String()
+
+    @classmethod
+    def mutate_and_get_payload(cls, root, info, otp, otp_device=None, **input):
+        user = info.context.user
+        if type(user) is AnonymousUser or not user.id:
+            raise PermissionDenied(_("mutation.authentication_required"))
+        try:
+            codes = recovery.reissue_recovery_codes(user, otp, otp_device)
+            return IssueRecoveryCodesMutation(success=True, codes=codes)
+        except SecondFactorError as exc:
+            # lockedUntil rides along when the devices are backing off, the
+            # way tokenAuth reports it, so a client knows to wait rather than
+            # reading a back-off as a wrong code.
+            return IssueRecoveryCodesMutation(
+                success=False,
+                error=exc.code,
+                locked_until=exc.extensions.get("lockedUntil"),
+            )
+        except Exception as exc:
+            logger.exception(exc)
+            return IssueRecoveryCodesMutation(
+                success=False, error=gettext_lazy("Failed to issue recovery codes")
+            )
+
+
 class ResetPasswordMutation(graphene.relay.ClientIDMutation):
     """
     Recover a user' account using its username or e-mail address.
@@ -2438,6 +2520,20 @@ class SetPasswordMutation(graphene.relay.ClientIDMutation):
 class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
     """Obtain JSON Web Token mutation, with auto-provisioning from tblUsers"""
 
+    class Arguments:
+        # Both optional. A client that knows nothing about a second factor
+        # sends neither; one refused with SECOND_FACTOR_REQUIRED resubmits
+        # the same call with otp. otp_device names the device a code was sent
+        # to, for channels that send one first; unset means any device.
+        otp = graphene.String(
+            description=gettext_lazy("Second-factor code from any confirmed device")
+        )
+        otp_device = graphene.String(
+            description=gettext_lazy(
+                "Device the code is for (a persistent id); unset tries all of them"
+            )
+        )
+
     @classmethod
     def mutate(cls, root, info, **kwargs):
 
@@ -2446,11 +2542,18 @@ class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
         request = info.context
 
         check_lockout(request)
-        info.context.user = user_authentication(request, username, password)
+        # Password and second factor both pass in here, ahead of the token
+        # super().mutate mints and of the session opened below.
+        info.context.user = authenticate_login(
+            request,
+            username,
+            password,
+            otp=kwargs.get("otp"),
+            otp_device=kwargs.get("otp_device"),
+        )
         result = super().mutate(cls, info, **kwargs)
         if jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
             revocation.bind_saved_refresh(result)
-        # After the token: a second factor goes ahead of this line, never behind.
         open_admin_session(request, info.context.user)
         return result
 
@@ -2623,6 +2726,8 @@ class Mutation(graphene.ObjectType):
     reset_password = ResetPasswordMutation.Field()
     set_password = SetPasswordMutation.Field()
     sign_out_everywhere = SignOutEverywhereMutation.Field()
+    reset_user_second_factor = ResetUserSecondFactorMutation.Field()
+    issue_recovery_codes = IssueRecoveryCodesMutation.Field()
 
     token_auth = OpenimisObtainJSONWebToken.Field()
     verify_token = graphql_jwt.mutations.Verify.Field()
