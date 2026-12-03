@@ -2371,8 +2371,8 @@ class ResetUserSecondFactorMutation(OpenIMISMutation):
     """Remove every second-factor device a user has and end their sessions.
 
     An OpenIMISMutation because this one has to leave a record: the base class
-    writes a mutation log row before anything runs and marks its outcome, so a
-    refused attempt is as visible as a granted one. The class name carries
+    writes a mutation log for authenticated attempts, including permission
+    refusals. The class name carries
     "User" and the input is named uuid because that pair is what links the row
     to the account it was about.
     """

@@ -227,11 +227,8 @@ class ResetUserSecondFactorMutationTest(openIMISGraphQLTestCase):
         )
 
         content = json.loads(response.content)
-        log = MutationLog.objects.get(
-            id=content["data"]["resetUserSecondFactor"]["internalId"]
-        )
-        self.assertEqual(log.status, MutationLog.ERROR)
-        self.assertIsNone(log.user_id)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(content["errors"][0]["extensions"]["code"], "UNAUTHENTICATED")
         self.assertTrue(devices.has_second_factor(self.target))
 
 
