@@ -1135,7 +1135,15 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
 
 class TokenRevocation(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True)
-    not_before = models.FloatField()
+    not_before = models.FloatField(null=True)
+    revoked_logins = models.JSONField(default=dict)
+
+
+class SavedRefreshLogin(models.Model):
+    token_digest = models.CharField(max_length=64, primary_key=True)
+    login_id = models.CharField(max_length=100)
+    authenticated_at = models.FloatField()
+    expires_at = models.FloatField(db_index=True)
 
 
 class UserGroup(models.Model):

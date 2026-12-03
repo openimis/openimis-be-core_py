@@ -25,6 +25,7 @@ def encode(payload, context=None):
     payload["nbf"] = int(now)
     payload["iat"] = int(now)
     payload["auth_time"] = revocation.token_auth_time(context, payload["username"], now)
+    payload["sid"] = revocation.token_login_id(context) or str(uuid.uuid4())
 
     return jwt.encode(
         payload, private_key, algorithm=keys.algorithm(), headers={"kid": kid}

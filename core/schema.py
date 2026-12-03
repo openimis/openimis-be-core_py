@@ -6,6 +6,7 @@ import sys
 import uuid
 
 import graphene
+from jwt import InvalidTokenError
 from django.utils.translation import gettext as _
 from copy import copy
 from datetime import datetime as py_datetime
@@ -25,6 +26,8 @@ from graphql_jwt.decorators import login_required
 from graphql_jwt.refresh_token.decorators import ensure_refresh_token
 from graphql_jwt.refresh_token.shortcuts import get_refresh_token
 from graphql_jwt.settings import jwt_settings
+from graphql_jwt import exceptions as jwt_exceptions
+from graphql_jwt.utils import get_credentials, get_payload
 import graphene_django_optimizer as gql_optimizer
 from core.services import (
     create_or_update_interactive_user,
@@ -59,7 +62,7 @@ from core.gql_errors import (
     safe_error_message,
 )
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import IntegrityError, transaction, models
+from django.db import DatabaseError, IntegrityError, transaction, models
 from django.db.models import Q, Count
 from django.db.models.expressions import RawSQL
 from django.http import HttpRequest
@@ -231,7 +234,7 @@ class ParsedJSONString(graphene.JSONString):
 
 def _check_csrf_token(request):
     user_agent = request.headers.get("User-Agent", "")
-    mode = getattr(settings, "MODE", "")
+    mode = str(getattr(settings, "MODE", "")).lower()
     is_testing = getattr(settings, "IS_TESTING", False)
     if not (mode == 'dev' or is_testing or any(
         bypass in user_agent
@@ -2445,6 +2448,8 @@ class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
         check_lockout(request)
         info.context.user = user_authentication(request, username, password)
         result = super().mutate(cls, info, **kwargs)
+        if jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
+            revocation.bind_saved_refresh(result)
         # After the token: a second factor goes ahead of this line, never behind.
         open_admin_session(request, info.context.user)
         return result
@@ -2467,10 +2472,14 @@ class OpenimisRefresh(graphql_jwt.mutations.Refresh):
         # Serialize rotation with revocation. The parent reloads the token
         # after the lock, so a token just revoked cannot issue a replacement.
         revocation.lock_user(saved_token.user_id)
-        with revocation.refresh_context(context, saved_token.created.timestamp()):
+        session, issued_at = revocation.saved_refresh_login(refresh_token, saved_token)
+        try:
+            revocation.assert_saved_refresh_current(saved_token.user, issued_at, session)
+        except InvalidTokenError as exc:
+            raise jwt_exceptions.JSONWebTokenError(_("Invalid token")) from exc
+        with revocation.refresh_context(context, issued_at, session):
             result = super().mutate(root, info, refresh_token=refresh_token, **kwargs)
-            # Materialize the replacement while the lock is still held.
-            result.refresh_token = str(result.refresh_token)
+            revocation.bind_saved_refresh(result)
             return result
 
 
@@ -2514,32 +2523,66 @@ class LogoutMutation(graphene.Mutation):
     def mutate(cls, root, info):
         request = info.context
 
-        cls._revoke_refresh_token(request)
-        cls._flush_django_session(request)
-        cls._delete_auth_cookies(request)
+        success = True
+        try:
+            cls._revoke_access_token(request)
+            cls._revoke_refresh_token(request)
+        except DatabaseError:
+            logger.exception("Could not revoke credentials on logout")
+            success = False
+        finally:
+            cls._flush_django_session(request)
+            cls._delete_auth_cookies(request)
+            cls._forget_presented_credentials(request)
 
-        return cls(success=True)
+        return cls(success=success)
 
     @staticmethod
-    def _revoke_refresh_token(request):
-        """Revoke the presented refresh token when it is stored server side.
+    def _forget_presented_credentials(request):
+        """Stop the rest of this request from authenticating with the revoked token.
 
-        No-op under the default sliding refresh tokens (JWT_LONG_RUNNING_REFRESH_TOKEN
-        off), which carry no server-side record to revoke.
+        graphql_jwt's middleware authenticates again for every field it
+        resolves while the user is anonymous, which django_logout just made
+        them. Unless LogoutMutation is in JWT_ALLOW_ANY_CLASSES, resolving
+        ``success`` would present the token revoked above and turn a
+        successful logout into "Invalid token".
         """
+        request.META.pop(jwt_settings.JWT_AUTH_HEADER_NAME, None)
+        cookies = getattr(request, "COOKIES", None)
+        if isinstance(cookies, dict):
+            cookies.pop(jwt_settings.JWT_COOKIE_NAME, None)
+
+    @staticmethod
+    def _revoke_access_token(request):
+        token = get_credentials(request)
+        if not token:
+            return
+        try:
+            payload = get_payload(token)
+        except jwt_exceptions.JSONWebTokenError:
+            return
+        session = revocation.login_id(payload)
+        if session is None:
+            return
+        user_id = User.objects.all().filter(username=payload["username"]).values_list("pk", flat=True).first()
+        if user_id is not None:
+            revocation.revoke_login(user_id, session, payload["exp"])
+
+    @staticmethod
+    @transaction.atomic
+    def _revoke_refresh_token(request):
         if not jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
             return
-
         token = request.COOKIES.get(jwt_settings.JWT_REFRESH_TOKEN_COOKIE_NAME)
         if not token:
             return
-
         try:
-            get_refresh_token(token, request).revoke(request)
-        except Exception as exc:
-            # An unknown, already revoked or malformed token is not a reason to
-            # fail the logout: the rest of the teardown still has to happen.
-            logger.info("Could not revoke refresh token on logout: %s", exc)
+            saved_token = get_refresh_token(token, request)
+        except jwt_exceptions.JSONWebTokenError:
+            return
+        session, _ = revocation.saved_refresh_login(token, saved_token)
+        revocation.revoke_login(saved_token.user_id, session)
+        saved_token.revoke(request)
 
     @staticmethod
     def _flush_django_session(request):
