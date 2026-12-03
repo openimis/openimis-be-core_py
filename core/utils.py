@@ -44,7 +44,23 @@ __all__ = [
     "ExtendedConnection",
     "get_scheduler_method_ref",
     "ExtendedRelayConnection",
+    "is_production_mode",
 ]
+
+
+def is_production_mode():
+    """Whether the instance runs in production ``MODE``, compared case-insensitively.
+
+    The assembly normalises ``MODE`` to lower case -- ``settings.MODE`` is always
+    ``'prod'`` or ``'dev'`` (``openIMIS/settings/common.py``:
+    ``MODE = os.environ.get("MODE", 'prod').lower()``). Several production-only
+    gates historically compared it against the upper-case literal ``"PROD"``,
+    which never matched, silently disabling the prod-only security middleware
+    (rate limiting and security headers). Normalising here keeps every gate firing
+    regardless of the case ``MODE`` is written in. Read at call time so a test may
+    override ``settings.MODE``.
+    """
+    return str(getattr(settings, "MODE", "")).lower() == "prod"
 
 
 class TimeUtils(object):

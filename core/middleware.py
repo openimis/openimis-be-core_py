@@ -7,6 +7,8 @@ from django.http import HttpResponse
 from rest_framework.exceptions import JsonResponse
 from django.conf import settings
 
+from core.utils import is_production_mode
+
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +36,7 @@ class SecurityHeadersMiddleware:
     def __call__(self, request):
         response = self.get_response(request)
 
-        if settings.MODE == "PROD":
+        if is_production_mode():
             response["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
             response["Content-Security-Policy"] = "default-src 'self';"
             response["X-Frame-Options"] = "DENY"
@@ -53,8 +55,7 @@ class GraphQLRateLimitMiddleware:
         group = settings.RATELIMIT_GROUP
         key = settings.RATELIMIT_KEY
         rate = settings.RATELIMIT_RATE
-        mode = settings.MODE
-        if mode == 'PROD' and request.path == '/api/graphql':
+        if is_production_mode() and request.path == '/api/graphql':
             rate_limited = is_ratelimited(
                 request=request,
                 group=group,
