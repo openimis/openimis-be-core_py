@@ -688,6 +688,26 @@ class ModuleConfigurationGQLType(DjangoObjectType):
         model = ModuleConfiguration
 
 
+class AuthenticatedNodeField(graphene.relay.node.NodeField):
+    """Require an authenticated user before resolving a Relay global ID."""
+
+    def wrap_resolve(self, parent_resolver):
+        resolve_node = super().wrap_resolve(parent_resolver)
+
+        def resolve(root, info, **kwargs):
+            user = getattr(getattr(info, "context", None), "user", None)
+            if user is None or not user.is_authenticated:
+                raise AuthenticationRequired()
+            return resolve_node(root, info, **kwargs)
+
+        return resolve
+
+
+def node_field(*args, **kwargs):
+    """Build a Relay node field that requires an authenticated user."""
+    return AuthenticatedNodeField(graphene.relay.Node, *args, **kwargs)
+
+
 class OrderedDjangoFilterConnectionField(DjangoFilterConnectionField):
     """
     Adapted from https://github.com/graphql-python/graphene/issues/251

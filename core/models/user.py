@@ -446,6 +446,7 @@ class InteractiveUser(OpenIMISMigrationModel):
         self.password = (
             pwd_hash.hexdigest().upper()
         )  # Legacy requires this to be uppercase
+
     def save(self, *args, **kwargs):
         update_fields = kwargs.get("update_fields")
         if (
