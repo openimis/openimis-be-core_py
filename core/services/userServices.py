@@ -1,4 +1,5 @@
 import logging
+from time import time
 from gettext import gettext as _
 
 from django.apps import apps
@@ -10,11 +11,13 @@ from django.template import loader
 from django.utils.http import urlencode
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
+from core.auth import revocation
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
 from django.contrib.auth import authenticate, login
+from django.db import transaction
 from rest_framework.exceptions import AuthenticationFailed, ParseError
 from django.db.models import Q
 
@@ -265,6 +268,22 @@ def create_or_update_core_user(
     return user, created
 
 
+def sign_out_everywhere(logged_user, username_to_sign_out=None):
+    """End every outstanding session for a user by moving their revocation point.
+
+    Defaults to the caller's own account. Naming anyone else requires the right
+    to update users, the same rule change_user_password applies.
+    """
+    if username_to_sign_out and username_to_sign_out != logged_user.username:
+        if not logged_user.has_perms(CoreConfig.gql_mutation_update_users_perms):
+            raise AuthenticationFailed("unauthorized")
+        user = User.objects.get(username=username_to_sign_out)
+    else:
+        user = logged_user
+
+    revocation.revoke(user.pk)
+
+
 def change_user_password(
     logged_user, username_to_update=None, old_password=None, new_password=None
 ):
@@ -279,7 +298,7 @@ def change_user_password(
         )
         if not (
             old_password_match
-            or user_to_update.stored_password == CoreConfig.locked_user_password_hash
+            or getattr(user_to_update, "stored_password", None) == CoreConfig.locked_user_password_hash
         ):
             raise ValidationError(_("core.wrong_old_password"))
 
@@ -311,12 +330,40 @@ def _try_auto_provision(username, password):
     return None
 
 
+@transaction.atomic
+def open_admin_session(request, user):
+    """Open a Django session for a staff user, for the routed admin site.
+
+    Deliberately not called from `user_authentication`: a session opened at
+    password-verification time exists before any second factor has been
+    presented. The caller that completes the login flow opens it instead, so the
+    ordering is a property of the flow rather than of each call site.
+    """
+    if not (getattr(user, "is_staff", False) and hasattr(request, "session")):
+        return False
+    revocation.lock_user(user.pk)
+    cutoff = revocation.user_not_before(user.username)
+    if cutoff is not None and revocation.token_auth_time(request, user.username, time()) <= cutoff:
+        return False
+    backend = next(
+        (
+            b
+            for b in settings.AUTHENTICATION_BACKENDS
+            if b.endswith("ModelBackend")
+        ),
+        settings.AUTHENTICATION_BACKENDS[-1],
+    )
+    login(request, user, backend=backend)
+    return True
+
+
 def user_authentication(request, username, password):
     if not username or not password:
         raise ParseError(_("Missing username or password"))
 
     _clear_jwt_cookies(request)
 
+    started_at = time()
     user = authenticate(request, username=username, password=password)
     if not user and not User.objects.filter(username__iexact=username).exists():
         user = _try_auto_provision(username, password)
@@ -325,17 +372,8 @@ def user_authentication(request, username, password):
         logger.debug(f"Authentication failed for username: {username}")
         raise AuthenticationFailed("INCORRECT_CREDENTIALS")
 
-    if getattr(user, "is_staff", False) and hasattr(request, "session"):
-        from django.conf import settings
-        backend = next(
-            (
-                b
-                for b in settings.AUTHENTICATION_BACKENDS
-                if b.endswith("ModelBackend")
-            ),
-            settings.AUTHENTICATION_BACKENDS[-1],
-        )
-        login(request, user, backend=backend)
+    if request is not None:
+        request._openimis_password_authentication = (user.username, started_at)
     return user
 
 

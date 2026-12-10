@@ -13,8 +13,7 @@ from django.contrib.auth.models import AnonymousUser
 from django.test import TestCase
 from graphql_relay import to_global_id
 
-from graphql_jwt.exceptions import JSONWebTokenError
-
+from core.gql_errors import AuthenticationRequired
 from core.gql_queries import RoleGQLType
 from core.schema import node_field
 from core.test_helpers import create_test_interactive_user, create_test_role
@@ -42,29 +41,30 @@ class NodeFieldTest(TestCase):
         cls.role = create_test_role(name="NodeFieldRole")
         cls.user = create_test_interactive_user(username="node_field_user")
 
-    def _execute(self, user):
+    def _execute(self, context):
         return _SCHEMA.execute(
             NODE_QUERY,
             variables={"id": to_global_id("RoleGQLType", self.role.id)},
-            context=SimpleNamespace(user=user),
+            context=context,
         )
 
     def test_anonymous_caller_is_refused(self):
-        result = self._execute(AnonymousUser())
+        result = self._execute(SimpleNamespace(user=AnonymousUser()))
 
         self.assertIsNotNone(result.errors)
-        self.assertIsInstance(result.errors[0].original_error, JSONWebTokenError)
+        self.assertIsInstance(result.errors[0].original_error, AuthenticationRequired)
         self.assertIsNone(result.data["node"])
 
     def test_missing_user_is_refused(self):
-        result = self._execute(None)
-
-        self.assertIsNotNone(result.errors)
-        self.assertIsInstance(result.errors[0].original_error, JSONWebTokenError)
-        self.assertIsNone(result.data["node"])
+        for context in (None, SimpleNamespace(user=None)):
+            with self.subTest(context=context):
+                result = self._execute(context)
+                self.assertIsNotNone(result.errors)
+                self.assertIsInstance(result.errors[0].original_error, AuthenticationRequired)
+                self.assertIsNone(result.data["node"])
 
     def test_authenticated_caller_reaches_the_node(self):
-        result = self._execute(self.user)
+        result = self._execute(SimpleNamespace(user=self.user))
 
         self.assertIsNone(result.errors)
         self.assertEqual("NodeFieldRole", result.data["node"]["name"])

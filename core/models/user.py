@@ -21,7 +21,7 @@ from django.contrib.auth.models import (
     Group,
 )
 from django.core.exceptions import ObjectDoesNotExist
-from django.db import models
+from django.db import models, transaction
 from django.utils.crypto import salted_hmac
 from graphql import GraphQLResolveInfo
 import core
@@ -36,6 +36,9 @@ from .openimis_model import OpenIMISMigrationModel, OpenIMISHistoryMixin  # , Op
 from core.utils import to_list_permissions
 from rest_framework.exceptions import AuthenticationFailed
 from core.access import evaluate_access_requirements, has_role_perms
+# Safe at module level: core.auth.revocation reaches models through
+# apps.get_model, so importing it here is not a cycle.
+from core.auth import revocation
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +175,17 @@ class TechnicalUser(AbstractBaseUser):
             usr.shallow_save()
 
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if (
+            not self._state.adding
+            and self._password is not None
+            and (update_fields is None or "password" in update_fields)
+        ):
+            with transaction.atomic():
+                super().save(*args, **kwargs)
+                self._bind_User()
+                revocation.revoke_for_credential(self, "t_user_id")
+            return
         super().save(*args, **kwargs)
         self._bind_User()
 
@@ -419,6 +433,11 @@ class InteractiveUser(OpenIMISMigrationModel):
         """
         return self.is_superuser
 
+    @classmethod
+    def locked_from_database(cls, pk):
+        """Read and lock the current database row, bypassing the object cache."""
+        return cls.objects.all().select_for_update().get(pk=pk)
+
     def set_password(self, raw_password, private_key=None):
         validate_password(raw_password)
         self.private_key = private_key or token_hex(128)
@@ -427,6 +446,19 @@ class InteractiveUser(OpenIMISMigrationModel):
         self.password = (
             pwd_hash.hexdigest().upper()
         )  # Legacy requires this to be uppercase
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if (
+            not self._state.adding
+            and (update_fields is None or "password" in update_fields)
+            and "password" in self.get_dirty_fields()
+        ):
+            with transaction.atomic():
+                result = super().save(*args, **kwargs)
+                revocation.revoke_for_credential(self, "i_user_id")
+            return result
+        return super().save(*args, **kwargs)
 
     def check_password(self, raw_password):
         from hashlib import sha256
@@ -773,10 +805,21 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
     def filter_validity(arg="validity", prefix="", **kwargs):
         return []
 
+    def get_username(self):
+        return self.username
+
     def check_password(self, *args, **kwargs):
-        if self._u:
-            return self._u.check_password(*args, **kwargs)
-        return False
+        credential = self._u
+        if credential is None:
+            return False
+        if isinstance(credential, InteractiveUser) and not credential._state.adding:
+            # Password authentication must see a rotation made by another
+            # worker even when the wrapper still has a cached interactive user.
+            credential = InteractiveUser.objects.all().filter(pk=credential.pk).first()
+            if credential is None:
+                return False
+            self.i_user = credential
+        return credential.check_password(*args, **kwargs)
 
     def save_history(self, **kwargs):
         # Prevent from saving history. It would lead to error due to username uniqueness.
@@ -932,8 +975,52 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
             refresh.revoke()
 
     def get_session_auth_hash(self):
+        """An HMAC over the credentials whose change has to end the session.
+
+        `get_user` compares this on every session-authenticated request and
+        flushes on a mismatch, so it is the only point where a revocation reaches
+        the session arm. It used to hash the username, which never changes -
+        hence neither a password change nor `sign_out_everywhere` ever ended a
+        session. A role change moves nothing here, which is deliberate.
+        """
+        return self._get_session_auth_hash()
+
+    def get_session_auth_fallback_hash(self):
+        # `get_user` calls this on every mismatch, a state only reachable since
+        # the hash above started tracking credentials.
+        for fallback_secret in settings.SECRET_KEY_FALLBACKS:
+            yield self._get_session_auth_hash(secret=fallback_secret)
+
+    def _get_session_auth_hash(self, secret=None):
         key_salt = "core.User.get_session_auth_hash"
-        return salted_hmac(key_salt, self.username).hexdigest()
+        # `password` is the stored hash on both user models that can be staff;
+        # the not-before adds the revocations that leave it alone. Both are read
+        # past the object cache: a worker's older copy would hash differently,
+        # flushing a valid session there or keeping a revoked one.
+        stored_password = self._stored_password()
+        not_before = revocation.user_not_before(self.username)
+        # Length-prefixed: either component can contain any separator, and a
+        # plain join would let two different triples share one hash.
+        parts = (
+            self.username,
+            stored_password,
+            "" if not_before is None else str(not_before),
+        )
+        payload = "".join(f"{len(part)}:{part}" for part in parts)
+        # sha256 as Django pins for this same hash; salted_hmac defaults to sha1.
+        return salted_hmac(
+            key_salt, payload, secret=secret, algorithm="sha256"
+        ).hexdigest()
+
+    def _stored_password(self):
+        _u = self._u
+        if _u is None or _u.pk is None or getattr(_u, "password", None) is None:
+            return ""
+        # .all() first: a plain QuerySet, which the object cache does not answer.
+        return (
+            type(_u).objects.all().filter(pk=_u.pk).values_list("password", flat=True).first()
+            or ""
+        )
 
     def get_health_facility(self):
         if self.claim_admin:
@@ -958,8 +1045,6 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
             # reloads the row, which looks the attribute up again, until the
             # recursion limit.
             raise AttributeError(f"User has no attribute {name}")
-        elif name == "get_session_auth_hash":
-            return False
         elif hasattr(self._u, name):
             return getattr(self._u, name)
         elif name in self.__dict__:
@@ -1047,6 +1132,19 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
     class Meta:
         managed = True
         db_table = "core_User"
+
+
+class TokenRevocation(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True)
+    not_before = models.FloatField(null=True)
+    revoked_logins = models.JSONField(default=dict)
+
+
+class SavedRefreshLogin(models.Model):
+    token_digest = models.CharField(max_length=64, primary_key=True)
+    login_id = models.CharField(max_length=100)
+    authenticated_at = models.FloatField()
+    expires_at = models.FloatField(db_index=True)
 
 
 class UserGroup(models.Model):

@@ -1,0 +1,200 @@
+from calendar import timegm
+from datetime import datetime, timedelta
+from secrets import token_hex
+
+import jwt as pyjwt
+from django.conf import settings as django_settings
+from django.test import TestCase, override_settings
+from graphql_jwt.settings import jwt_settings
+
+from core.auth import decode
+from core.test_helpers import create_test_interactive_user
+
+DEPLOYMENT_KID = "deployment-2026-09"
+DEPLOYMENT_KEY = token_hex(32)
+
+with_deployment_key = override_settings(
+    JWT_DEPLOYMENT_KEYS={DEPLOYMENT_KID: DEPLOYMENT_KEY},
+    JWT_DEPLOYMENT_ALGORITHM="HS256",
+)
+
+
+def _password():
+    """Generated, so no password-shaped literal ends up in the repository."""
+    return token_hex(16) + "Aa1!"
+
+
+def _exp(days=1):
+    return timegm((datetime.utcnow() + timedelta(days=days)).utctimetuple())
+
+
+def _sign(key, kid=None, algorithm="HS256", **claims):
+    # iat by default: the encoder always emits one, so a fixture without it is
+    # testing a token shape that no longer exists. Pass iat=None for that case.
+    payload = {"exp": _exp(), "iat": _exp(days=0), **claims}
+    payload = {k: v for k, v in payload.items() if v is not None}
+    return pyjwt.encode(
+        payload, key, algorithm=algorithm, headers={"kid": kid} if kid else None
+    )
+
+
+class LegacyTokenRejectedTest(TestCase):
+    """The migration window is closed: a token signed with the per-user salt
+    carries no kid, and nothing routes it any more.
+    """
+
+    def setUp(self):
+        self.password = _password()
+        self.user = create_test_interactive_user(
+            username="authLegacyGone", password=self.password
+        )
+
+    def test_a_token_signed_with_the_user_salt_is_rejected(self):
+        token = _sign(self.user.i_user.private_key, username=self.user.username)
+
+        with self.assertRaises(pyjwt.InvalidTokenError):
+            decode(token)
+
+    def test_a_token_signed_with_the_deployment_wide_secret_is_rejected(self):
+        # The second legacy regime: a user with no salt was signed with
+        # SECRET_KEY, which is what made forging one only as hard as that value.
+        token = _sign(jwt_settings.JWT_SECRET_KEY, username=self.user.username)
+
+        with self.assertRaises(pyjwt.InvalidTokenError):
+            decode(token)
+
+    def test_rejecting_one_reads_no_user_row(self):
+        # The legacy provider resolved its key from the unverified username.
+        token = _sign(jwt_settings.JWT_SECRET_KEY, username=self.user.username)
+
+        with self.assertNumQueries(0):
+            with self.assertRaises(pyjwt.InvalidTokenError):
+                decode(token)
+
+
+@with_deployment_key
+class DeploymentKeyDecodeTest(TestCase):
+    """Tokens signed with the deployment keypair, selected by the kid header.
+
+    The exception type matters as much as the rejection: anything that is not an
+    InvalidTokenError reaches the client as a 500, not an auth failure.
+    """
+
+    def test_deployment_token_needs_one_query_for_the_revocation_check(self):
+        # Key selection still touches no database. The single query is the
+        # revocation check reading the user's not-before.
+        token = _sign(DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser")
+
+        with self.assertNumQueries(1):
+            payload = decode(token)
+
+        self.assertEqual(payload["username"], "noSuchUser")
+
+    def test_unknown_kid_does_not_fall_back_to_the_legacy_path(self):
+        token = _sign(DEPLOYMENT_KEY, kid="not-provisioned", username="noSuchUser")
+
+        with self.assertNumQueries(0):
+            with self.assertRaises(pyjwt.InvalidTokenError):
+                decode(token)
+
+    def test_kid_signed_with_the_wrong_key_is_rejected(self):
+        token = _sign(token_hex(32), kid=DEPLOYMENT_KID, username="noSuchUser")
+
+        with self.assertRaises(pyjwt.InvalidTokenError):
+            decode(token)
+
+    def test_expired_deployment_token_is_rejected(self):
+        token = _sign(
+            DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser", exp=_exp(days=-1)
+        )
+
+        with self.assertRaises(pyjwt.ExpiredSignatureError):
+            decode(token)
+
+    def test_token_without_an_issue_time_is_rejected(self):
+        # Every token the encoder emits carries iat (core/auth/encode.py), and
+        # the legacy tokens that did not are rejected outright now. Requiring it
+        # is what makes the fail-closed branch in assert_not_revoked unreachable.
+        token = _sign(
+            DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser", iat=None
+        )
+
+        with self.assertRaises(pyjwt.MissingRequiredClaimError):
+            decode(token)
+
+    def test_token_without_username_is_rejected(self):
+        token = _sign(DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, sub="noSuchUser")
+
+        with self.assertRaises(pyjwt.MissingRequiredClaimError):
+            decode(token)
+
+
+def _with_jwt(**overrides):
+    """Override inside GRAPHQL_JWT: graphql_jwt reloads its cached settings on
+    the setting_changed signal, but only for the dict as a whole.
+    """
+    return override_settings(
+        GRAPHQL_JWT={**django_settings.GRAPHQL_JWT, **overrides}
+    )
+
+
+@with_deployment_key
+class IssuerAndAudienceTest(TestCase):
+    """Both are enforced only when the deployment names them. dist_dkr ships
+    JWT_AUDIENCE blank and the assembly leaves both unset, so enforcing either
+    unconditionally would reject every token in most deployments.
+    """
+
+    def test_audience_is_not_required_when_none_is_configured(self):
+        token = _sign(DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser")
+
+        self.assertEqual(decode(token)["username"], "noSuchUser")
+
+    def test_audience_is_required_once_configured(self):
+        with _with_jwt(JWT_AUDIENCE="openimis"):
+            token = _sign(DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser")
+
+            with self.assertRaises(pyjwt.MissingRequiredClaimError):
+                decode(token)
+
+    def test_a_matching_audience_decodes(self):
+        with _with_jwt(JWT_AUDIENCE="openimis"):
+            token = _sign(
+                DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser", aud="openimis"
+            )
+
+            self.assertEqual(decode(token)["username"], "noSuchUser")
+
+    def test_issuer_is_not_required_when_none_is_configured(self):
+        token = _sign(DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser")
+
+        self.assertEqual(decode(token)["username"], "noSuchUser")
+
+    def test_issuer_is_required_once_configured(self):
+        with _with_jwt(JWT_ISSUER="https://ours.example.test"):
+            token = _sign(DEPLOYMENT_KEY, kid=DEPLOYMENT_KID, username="noSuchUser")
+
+            with self.assertRaises(pyjwt.InvalidTokenError):
+                decode(token)
+
+    def test_a_matching_issuer_decodes(self):
+        with _with_jwt(JWT_ISSUER="https://ours.example.test"):
+            token = _sign(
+                DEPLOYMENT_KEY,
+                kid=DEPLOYMENT_KID,
+                username="noSuchUser",
+                iss="https://ours.example.test",
+            )
+
+            self.assertEqual(decode(token)["username"], "noSuchUser")
+
+    def test_a_foreign_issuer_is_not_ours(self):
+        token = _sign(
+            DEPLOYMENT_KEY,
+            kid=DEPLOYMENT_KID,
+            username="noSuchUser",
+            iss="https://elsewhere.example.test",
+        )
+
+        with self.assertRaises(pyjwt.InvalidIssuerError):
+            decode(token)
