@@ -1618,6 +1618,7 @@ class Query(graphene.ObjectType):
                     field=custom_filter.field,
                     filter=custom_filter.filter,
                     type=custom_filter.type,
+                    options=getattr(custom_filter, "options", None),
                 )
             )
         return possible_filters
