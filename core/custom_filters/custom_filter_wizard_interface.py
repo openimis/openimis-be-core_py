@@ -35,10 +35,16 @@ class CustomFilterWizardInterface:
         Load the definition of how to create filters.
 
         This method retrieves the definition of how to create filters and returns it as a list of named tuples.
-        Each named tuple is built with the provided `tuple_type` and has the fields `field`, `filter`, and `value`.
+        Each named tuple is built with the provided `tuple_type` and has the fields `field`, `filter`, and `type`,
+        plus the optional `options` (default None).
 
-        Example named tuple: <Type>(field=<str>, filter=<str>, value=<str>)
-        Example usage: BenefitPlan(field='income', filter='lt, gte, icontains, exact', value='')
+        `options` lists the values a field accepts, so that a client can offer a list instead of a free input.
+        Each option is a mapping (or an object) with `value`, the code to filter on, and `label`, the text to show.
+
+        Example named tuple: <Type>(field=<str>, filter=<list>, type=<str>, options=<list or None>)
+        Example usage: BenefitPlan(field='income', filter=['lt', 'gte'], type='integer')
+        Example with options: BenefitPlan(field='residence', filter=['iexact'], type='string',
+                                          options=[{'value': '1', 'label': 'Rural'}])
 
         :param tuple_type: The type of the named tuple.
         :type tuple_type: type
