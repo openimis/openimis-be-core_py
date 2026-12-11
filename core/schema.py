@@ -72,7 +72,7 @@ from django.utils.timezone import now
 from graphene.utils.str_converters import to_snake_case, to_camel_case
 from graphene_django.filter import DjangoFilterConnectionField
 import graphql_jwt
-from rest_framework.exceptions import AuthenticationFailed, APIException
+from rest_framework.exceptions import APIException
 from axes.handlers.database import AxesDatabaseHandler
 from axes.models import AccessAttempt
 from typing import List, Dict, Any
