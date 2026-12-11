@@ -14,6 +14,7 @@ authenticate with one working.
 from rest_framework.authentication import BasicAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 
+from core.auth import local_login
 from core.auth.login import SECOND_FACTOR_REQUIRED, mfa_required
 
 
@@ -25,6 +26,12 @@ class SecondFactorBasicAuthentication(BasicAuthentication):
         # differently to a wrong password and to an enrolled user, and the
         # header would enumerate who is enrolled.
         user, auth = super().authenticate_credentials(userid, password, request)
+        if not local_login.allowed(user):
+            raise AuthenticationFailed(local_login.LOCAL_LOGIN_DISABLED)
+        if local_login.break_glass_in_force(user):
+            # Basic cannot carry the warning a break-glass login owes, nor a
+            # code: the token flow is where a break-glass account logs in.
+            raise AuthenticationFailed(local_login.LOCAL_LOGIN_DISABLED)
         if mfa_required(user):
             # Nothing here can carry a code - the header has two fields. The
             # token flow is where an enrolled user logs in.
