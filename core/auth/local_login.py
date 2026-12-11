@@ -62,20 +62,28 @@ def mode():
     the failure visible instead, the way core.auth.policy.mandates does.
     """
     if CoreConfig.local_login is None:
-        from core.auth import policy
-
-        policy.load()
-        if policy.is_unread():
-            raise ImproperlyConfigured(
-                "The core configuration could not be read; refusing to decide "
-                "who may log in locally until it can be."
-            )
+        _load()
     value = CoreConfig.local_login
     if value not in MODES:
         raise ImproperlyConfigured(
             f"local_login is {value!r}; it must be one of {', '.join(MODES)}."
         )
     return value
+
+
+def _load():
+    """Read only this key. Not policy.load(): that re-applies the whole
+    second-factor policy, which would overwrite a policy set since start."""
+    from core.auth import policy
+
+    try:
+        cfg = policy._read()
+    except Exception as exc:
+        raise ImproperlyConfigured(
+            "The core configuration could not be read; refusing to decide "
+            "who may log in locally until it can be."
+        ) from exc
+    configure(cfg)
 
 
 def is_break_glass(user):

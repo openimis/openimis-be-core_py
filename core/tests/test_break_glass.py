@@ -18,7 +18,11 @@ from core.auth.login import (
 )
 from core.models import ModuleConfiguration, User
 from core.models.openimis_graphql_test_case import openIMISGraphQLTestCase
-from core.test_helpers import create_test_interactive_user, create_test_technical_user
+from core.test_helpers import (
+    create_test_interactive_user,
+    create_test_role,
+    create_test_technical_user,
+)
 from core.tests.test_second_factor import _code
 from core.tests.test_second_factor_policy import (
     _basic_request,
@@ -48,8 +52,11 @@ class _Users:
     @classmethod
     def setUpTestData(cls):
         cls.password = _password()
+        # A role of its own: with no roles the helper grants the admin role,
+        # which makes the user a superuser - a break-glass account.
+        cls.role = create_test_role(name="bgFieldAgent")
         cls.normal = create_test_interactive_user(
-            username="bgNormal", password=cls.password
+            username="bgNormal", password=cls.password, roles=[cls.role.id]
         )
         cls.admin = _superuser("bgAdmin", cls.password)
         cls.enrolled_admin = _superuser("bgAdminTotp", cls.password)
@@ -75,6 +82,16 @@ class LocalLoginAllowedTest(_Users, TestCase):
             self.assertFalse(local_login.allowed(self.normal))
             self.assertFalse(local_login.allowed(self.admin))
             self.assertTrue(local_login.allowed(self.technical))
+
+    def test_loading_the_mode_leaves_the_policy_in_force_alone(self):
+        # Reading local_login lazily must not re-apply the second-factor
+        # policy: that reset a policy set since start (seen in
+        # TokenAuthEnrolmentRequiredTest).
+        with patch.multiple(
+            CoreConfig, local_login=None, second_factor_policy=policy.MANDATORY
+        ):
+            local_login.mode()
+            self.assertEqual(CoreConfig.second_factor_policy, policy.MANDATORY)
 
     def test_an_unknown_mode_is_refused_not_guessed(self):
         with _mode("open_sesame"):
@@ -192,7 +209,10 @@ class TokenAuthBreakGlassTest(openIMISGraphQLTestCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.password = _password()
-        create_test_interactive_user(username="bgGqlNormal", password=cls.password)
+        role = create_test_role(name="bgGqlFieldAgent")
+        create_test_interactive_user(
+            username="bgGqlNormal", password=cls.password, roles=[role.id]
+        )
         _superuser("bgGqlAdmin", cls.password)
 
     def _login(self, username):
