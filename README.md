@@ -647,7 +647,13 @@ This will make the data appear in the masked way again.
 ## Password hashing
 
 Interactive users' passwords are hashed with argon2id, using Django's
-`Argon2PasswordHasher` and its default parameters. Rows written before this
+`Argon2PasswordHasher` with a bounded cost pinned in `core.auth.passwords`:
+`time_cost=2`, `memory_cost=19456` (19 MiB), `parallelism=1`, the OWASP
+minimum. That is about 20 ms and one core per check. Django's own defaults
+(100 MiB and eight threads per check) are not used: every login and every HTTP
+Basic request by an interactive user pays the cost, and a burst of logins on a
+small multi-worker host would exhaust its memory. A hash written with other
+parameters is rewritten at its next verified login. Rows written before this
 hold a single `SHA256(password + salt)` in uppercase hex, which has no work
 factor; they keep authenticating and are upgraded as their owners log in.
 

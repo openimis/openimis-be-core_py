@@ -31,7 +31,28 @@ ARGON2 = "argon2"
 SHA256 = "sha256"
 HASHERS = (ARGON2, SHA256)
 
-_argon2 = Argon2PasswordHasher()
+
+class _BoundedArgon2PasswordHasher(Argon2PasswordHasher):
+    """argon2id with a cost fixed here, not inherited from Django.
+
+    Django's defaults (time_cost=2, memory_cost=102400 KiB, parallelism=8) cost
+    100 MiB and eight threads per check in flight. Every interactive login, and
+    every HTTP Basic request an interactive user makes, pays that, so a burst of
+    logins on a small multi-worker host can exhaust its memory. These values are
+    the OWASP minimum for argon2id: about 19 MiB and one core per check, roughly
+    20 ms on current hardware.
+
+    Pinned rather than inherited so that a Django upgrade cannot change what a
+    login costs. Raising them later is safe: must_update() compares a stored
+    hash with these attributes, so each row is rewritten at its next login.
+    """
+
+    time_cost = 2
+    memory_cost = 19456
+    parallelism = 1
+
+
+_argon2 = _BoundedArgon2PasswordHasher()
 _ARGON2_PREFIX = _argon2.algorithm + "$"
 
 #: `rehash` is only ever True when `ok` is: a wrong password proves nothing

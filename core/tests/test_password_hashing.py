@@ -134,6 +134,29 @@ class VerifyTest(_PinnedHasher, SimpleTestCase):
                     passwords.Verification(False, False),
                 )
 
+    def test_the_argon2_cost_is_pinned(self):
+        # 19 MiB, two passes, one lane per check: a Django upgrade must not
+        # change what a login costs without this test saying so.
+        self.configure(passwords.ARGON2)
+        encoded = passwords.hash_password(_password(), token_hex(16))
+        self.assertIn("$m=19456,t=2,p=1$", encoded)
+
+    def test_a_hash_with_other_parameters_is_rewritten_once_it_verifies(self):
+        from django.contrib.auth.hashers import Argon2PasswordHasher
+
+        self.configure(passwords.ARGON2)
+        raw = _password()
+        django_default = Argon2PasswordHasher().encode(raw, Argon2PasswordHasher().salt())
+        self.assertIn("$m=102400,t=2,p=8$", django_default)
+        self.assertEqual(
+            passwords.verify(raw, django_default, None),
+            passwords.Verification(True, True),
+        )
+        self.assertEqual(
+            passwords.verify(_password(), django_default, None),
+            passwords.Verification(False, False),
+        )
+
     def test_a_malformed_argon2_string_fails_rather_than_raising(self):
         # A corrupt row is a failed login, not a 500.
         self.configure(passwords.ARGON2)
