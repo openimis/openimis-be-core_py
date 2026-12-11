@@ -14,10 +14,14 @@ Basic, and the Django admin's own form is gone - core.auth.admin_login sends it
 to the frontend login, whose session open_admin_session then provides.
 """
 
+import logging
+
 from django.contrib.auth.signals import user_login_failed
 
-from core.auth import devices, policy, second_factor
+from core.auth import devices, local_login, policy, second_factor
 from core.services.userServices import user_authentication
+
+logger = logging.getLogger(__name__)
 
 #: Password accepted; the user has a confirmed device and sent no code.
 SECOND_FACTOR_REQUIRED = "SECOND_FACTOR_REQUIRED"
@@ -47,6 +51,19 @@ class SecondFactorError(Exception):
         self.extensions = {"code": code, **extensions}
 
 
+class LocalLoginDisabled(SecondFactorError):
+    """The password was right, and this account must log in through the
+    identity provider (core.auth.local_login).
+
+    A SecondFactorError on purpose: every caller of authenticate_login already
+    turns one into its own error shape, so this refusal reaches the GraphQL and
+    REST logins without either of them changing.
+    """
+
+    def __init__(self):
+        super().__init__(local_login.LOCAL_LOGIN_DISABLED)
+
+
 def mfa_required(user):
     """Whether this login must present a second factor.
 
@@ -69,8 +86,35 @@ def authenticate_login(request, username, password, otp=None, otp_device=None):
     the client.
     """
     user = user_authentication(request, username, password)
+    # After the password, not before: refusing earlier would answer a wrong
+    # password and a restricted account differently, and enumerate accounts.
+    if not local_login.allowed(user):
+        raise LocalLoginDisabled()
+    if local_login.break_glass_in_force(user):
+        return _break_glass_login(request, user, username, otp, otp_device)
     if not mfa_required(user):
         return user
+    return _second_factor(request, user, username, otp, otp_device)
+
+
+def _break_glass_login(request, user, username, otp, otp_device):
+    """A superuser logging in locally while an identity provider is in charge.
+
+    With a confirmed device the code is required as for anyone. Without one the
+    password is accepted - whatever the policy says - and the login carries a
+    warning, because a break-glass account that cannot be used defeats its
+    purpose.
+    """
+    logger.warning("Break-glass login by %s", user.username)
+    if devices.has_second_factor(user):
+        return _second_factor(request, user, username, otp, otp_device)
+    logger.warning("Break-glass account %s has no second factor", user.username)
+    if request is not None:
+        request._openimis_login_warnings = [local_login.BREAK_GLASS_NO_SECOND_FACTOR]
+    return user
+
+
+def _second_factor(request, user, username, otp, otp_device):
     if not devices.has_second_factor(user):
         # The policy binds a user who has nothing to present. Ahead of the otp
         # branch so a stray code reads as "enrol" rather than as a wrong code,

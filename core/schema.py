@@ -2656,6 +2656,10 @@ class SetPasswordMutation(graphene.relay.ClientIDMutation):
 class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
     """Obtain JSON Web Token mutation, with auto-provisioning from tblUsers"""
 
+    # Codes the login succeeded despite, e.g. BREAK_GLASS_NO_SECOND_FACTOR.
+    # Null on an ordinary login, so a client that never asks sees nothing new.
+    warnings = graphene.List(graphene.String)
+
     class Arguments:
         # Both optional. A client that knows nothing about a second factor
         # sends neither; one refused with SECOND_FACTOR_REQUIRED resubmits
@@ -2691,6 +2695,7 @@ class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
         if jwt_settings.JWT_LONG_RUNNING_REFRESH_TOKEN:
             revocation.bind_saved_refresh(result)
         open_admin_session(request, info.context.user)
+        result.warnings = getattr(request, "_openimis_login_warnings", None)
         return result
 
 

@@ -39,6 +39,9 @@ def configure(cfg):
     the configuration row is saved, so a policy change takes effect without a
     restart.
     """
+    from core.auth import local_login
+
+    local_login.configure(cfg)
     CoreConfig.second_factor_policy = cfg["second_factor_policy"]
     CoreConfig.second_factor_mandatory_roles = list(
         cfg["second_factor_mandatory_roles"] or []
@@ -93,6 +96,7 @@ def load():
         logger.info("Second-factor policy not loaded: %s", unavailability_reason())
         _unread = True
         CoreConfig.second_factor_policy = None
+        CoreConfig.local_login = None
         return
     try:
         cfg = _read()
@@ -106,6 +110,7 @@ def load():
         )
         _unread = True
         CoreConfig.second_factor_policy = None
+        CoreConfig.local_login = None
         return
     _unread = False
     configure(cfg)
