@@ -2500,7 +2500,7 @@ class SignOutEverywhereMutation(graphene.relay.ClientIDMutation):
             logger.exception(exc)
             return SignOutEverywhereMutation(
                 success=False,
-                error=gettext_lazy("Failed to sign the user out everywhere"),
+                error=gettext_lazy("core.sign_out_everywhere.failed"),
             )
 
 
@@ -2582,7 +2582,7 @@ class IssueRecoveryCodesMutation(graphene.relay.ClientIDMutation):
         except Exception as exc:
             logger.exception(exc)
             return IssueRecoveryCodesMutation(
-                success=False, error=gettext_lazy("Failed to issue recovery codes")
+                success=False, error=gettext_lazy("core.issue_recovery_codes.failed")
             )
 
 
@@ -2665,7 +2665,7 @@ class EnrolSecondFactorMutation(graphene.relay.ClientIDMutation):
         except Exception as exc:
             logger.exception(exc)
             return cls(
-                success=False, error=gettext_lazy("Failed to enrol a second factor")
+                success=False, error=gettext_lazy("core.enrol_second_factor.failed")
             )
 
 
@@ -2712,7 +2712,7 @@ class ConfirmSecondFactorMutation(graphene.relay.ClientIDMutation):
             logger.exception(exc)
             return cls(
                 success=False,
-                error=gettext_lazy("Failed to confirm the second factor"),
+                error=gettext_lazy("core.confirm_second_factor.failed"),
             )
 
 
@@ -2793,12 +2793,10 @@ class OpenimisObtainJSONWebToken(mixins.ResolveMixin, JSONWebTokenMutation):
         # the same call with otp. otp_device names the device a code was sent
         # to, for channels that send one first; unset means any device.
         otp = graphene.String(
-            description=gettext_lazy("Second-factor code from any confirmed device")
+            description=gettext_lazy("core.token_auth.otp_description")
         )
         otp_device = graphene.String(
-            description=gettext_lazy(
-                "Device the code is for (a persistent id); unset tries all of them"
-            )
+            description=gettext_lazy("core.token_auth.otp_device_description")
         )
 
     @classmethod
