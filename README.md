@@ -174,6 +174,40 @@ The django-otp device models are not exposed on the Django admin. Removing a
 device there would need no right of its own, write no record, and leave every
 session the lost device opened still running.
 
+### Restricting the local login (identity provider and break-glass)
+
+When an identity provider (Keycloak, see OP-3381) authenticates the interactive
+users, the openIMIS password login can be restricted with one key of the `core`
+module configuration:
+
+```json
+{
+  "local_login": "break_glass"
+}
+```
+
+| `local_login` | password login (`tokenAuth`, FHIR login, HTTP Basic) and locally issued tokens |
+|---|---|
+| `enabled` (default) | everyone, as before |
+| `break_glass` | superusers and technical users only |
+| `disabled` | technical users only |
+
+The restriction applies after the password check, so a wrong password and a
+restricted account cannot be told apart. A refused account receives
+`LOCAL_LOGIN_DISABLED`. It also applies when a locally issued token is decoded,
+so tokens minted before the switch stop working with it: the local issuer stays
+registered next to the identity provider, but only for the accounts listed
+above.
+
+The superusers are the break-glass accounts: they keep a way in when the
+identity provider is down or misconfigured. Keep them few, with passwords held
+offline. A break-glass account with a confirmed second-factor device must
+present a code as usual. One without a device still logs in on its password,
+whatever `second_factor_policy` says. The `tokenAuth` response then carries
+`warnings: ["BREAK_GLASS_NO_SECOND_FACTOR"]`, and every break-glass login is
+logged at WARNING. HTTP Basic refuses break-glass accounts, because it can carry
+neither the warning nor a code.
+
 ### Adding a channel that sends the code (SMS, WhatsApp, email)
 
 Nothing above changes. A server-sent code is a django-otp `SideChannelDevice`
@@ -672,6 +706,7 @@ This will make the data appear in the masked way again.
 * gql_mutation_update_roles_perms: required rights to call updateRole  GraphQL Mutation (default: ["122003"])
 * gql_mutation_delete_roles_perms: required rights to call deleteRole GraphQL Mutation (default: ["152104"])
 * gql_mutation_duplicate_roles_perms: required rights to call duplicateRole GraphQL Mutation (default: ["152105"])
+* local_login: who may still log in with an openIMIS password - `"enabled"` (default), `"break_glass"` (superusers and technical users) or `"disabled"` (technical users). See "Restricting the local login" above.
 * gql_mutation_reset_second_factor_perms: required rights to call resetUserSecondFactor GraphQL Mutation (default: ["121705"])
 
 ### Optional notification push
