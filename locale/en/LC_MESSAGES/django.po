@@ -46,7 +46,7 @@ msgstr ""
 #: core/schema.py:1925 core/schema.py:1989 core/schema.py:2018
 #: core/schema.py:2241
 msgid "mutation.authentication_required"
-msgstr ""
+msgstr "You must be logged in to do this."
 
 #: core/gql_errors.py:60
 msgid "An unexpected error occurred, please contact your administrator"
@@ -217,35 +217,35 @@ msgstr "%(id)s - %(legacy_id)s - from %(validity_from)s - to %(validity_to)s"
 
 #: core/schema.py:1699
 msgid "mutation.duplicate_of_role_name"
-msgstr ""
+msgstr "A role with this name already exists."
 
 #: core/schema.py:2042
 msgid "mutation.user_is_superuser_not_grantable"
-msgstr ""
+msgstr "Only a superuser can grant or remove the superuser flag."
 
 #: core/schema.py:2047
 msgid "mutation.user_cannot_demote_self"
-msgstr ""
+msgstr "You cannot remove the superuser flag from your own account."
 
 #: core/schema.py:2060
 msgid "mutation.user_email_invalid"
-msgstr ""
+msgstr "The email address is not valid."
 
 #: core/schema.py:2063
 msgid "mutation.user_email_duplicated"
-msgstr ""
+msgstr "This email address is already used by another user."
 
 #: core/schema.py:2065
 msgid "mutation.user_no_email_provided"
-msgstr ""
+msgstr "An email address is required."
 
 #: core/schema.py:2070
 msgid "mutation.user_username_too_long"
-msgstr ""
+msgstr "The username is too long."
 
 #: core/schema.py:2073
 msgid "mutation.user_username_not_changeable"
-msgstr ""
+msgstr "The username cannot be changed."
 
 #: core/schema.py:2253
 msgid "Failed to change user password"
@@ -278,7 +278,7 @@ msgstr ""
 #: core/services/userServices.py:48 core/services/userServices.py:160
 #: core/services/userServices.py:204
 msgid "core.user.edit_historical_data_error"
-msgstr ""
+msgstr "A historical (closed) user record cannot be edited."
 
 #: core/services/userServices.py:277
 msgid "core.wrong_old_password"
@@ -418,3 +418,35 @@ msgstr ""
 
 #~ msgid "Task Triage"
 #~ msgstr "Task Triage"
+
+#: core/schema.py
+msgid "core.sign_out_everywhere.failed"
+msgstr "Failed to sign the user out everywhere."
+
+#: core/schema.py
+msgid "core.issue_recovery_codes.failed"
+msgstr "Failed to issue recovery codes."
+
+#: core/schema.py
+msgid "core.enrol_second_factor.failed"
+msgstr "Failed to enrol a second factor."
+
+#: core/schema.py
+msgid "core.confirm_second_factor.failed"
+msgstr "Failed to confirm the second factor."
+
+#: core/schema.py
+msgid "core.token_auth.otp_description"
+msgstr "Second-factor code from any confirmed device"
+
+#: core/schema.py
+msgid "core.token_auth.otp_device_description"
+msgstr "Device the code is for (a persistent id); unset tries all of them"
+
+#: core/auth/recovery.py
+msgid "core.user.not_interactive"
+msgstr "This operation is only available for interactive users."
+
+#: core/schema.py
+msgid "Invalid token"
+msgstr ""
