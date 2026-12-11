@@ -87,7 +87,16 @@ class NotificationTestCase(TestCase):
             "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}
         },
     )
-    def test_authenticated_socket_receives_versioned_change_event(self):
+    # channels' consumer calls django.db.close_old_connections() on every
+    # dispatch and on disconnect. async_to_sync runs it on this thread, where
+    # TestCase holds the connection inside its class-wide atomic block, so
+    # autocommit differs from settings and Django closes the connection: every
+    # later test of the class then fails with "the connection is closed".
+    # The consumer touches no database, so the housekeeping is skipped here.
+    @patch("channels.db.close_old_connections")
+    def test_authenticated_socket_receives_versioned_change_event(
+        self, _close_old_connections
+    ):
         user = self.user
 
         async def scenario():
