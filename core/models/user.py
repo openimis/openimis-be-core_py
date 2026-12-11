@@ -32,7 +32,7 @@ from .base import ExtendableModel, Language, UUIDModel
 from .row_security import ParentScope
 from .versioned_model import VersionedModel
 from .openimis_model import OpenIMISMigrationModel, OpenIMISHistoryMixin  # , OpenIMISModel
-from core.utils import get_cache_key, to_list_permissions
+from core.utils import to_list_permissions
 from rest_framework.exceptions import AuthenticationFailed
 from core.access import evaluate_access_requirements, has_role_perms
 # Safe at module level: core.auth.revocation reaches models through
@@ -493,7 +493,7 @@ class InteractiveUser(OpenIMISMigrationModel):
         )
         # Drop the cached copy rather than writing this instance over it, for
         # the same staleness reason. The next read repopulates it.
-        cache.delete(get_cache_key(type(self), self.pk))
+        self.delete_cache()
 
     @classmethod
     def is_interactive_user(cls, user):
