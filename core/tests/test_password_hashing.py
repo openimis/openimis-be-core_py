@@ -217,8 +217,9 @@ def _make_legacy(user, raw):
     user.i_user.refresh_from_db()
 
 
-def _not_before(row):
-    return (row["json_ext"] or {}).get(revocation.NOT_BEFORE_KEY)
+def _not_before(user):
+    # Revocation lives in core_TokenRevocation, keyed on the core User.
+    return revocation.user_not_before(user.username)
 
 
 class InteractiveUserPasswordTest(_PinnedHasher, TestCase):
@@ -245,15 +246,18 @@ class InteractiveUserPasswordTest(_PinnedHasher, TestCase):
     def test_the_check_that_verifies_a_legacy_row_rewrites_it(self):
         _make_legacy(self.user, self.raw)
         before = _stored(self.user)
+        not_before = _not_before(self.user)
 
         self.assertTrue(self.user.i_user.check_password(self.raw))
 
         after = _stored(self.user)
         self.assertTrue(after["password"].startswith("argon2$"))
-        # Only the hash moved. The version is untouched too: re-encoding a
-        # password is not a change to the credential.
+        # Only the hash moved, and nothing was revoked: a save() would have
+        # gone through InteractiveUser.save, which revokes on a password
+        # change. The version is untouched too: re-encoding a password is not
+        # a change to the credential.
         self.assertEqual(after["private_key"], before["private_key"])
-        self.assertEqual(_not_before(after), _not_before(before))
+        self.assertEqual(_not_before(self.user), not_before)
         self.assertEqual(after["version"], before["version"])
         # And the rewritten row verifies on its own, without a second rewrite.
         self.assertTrue(self.user.i_user.check_password(self.raw))
@@ -289,21 +293,20 @@ class InteractiveUserPasswordTest(_PinnedHasher, TestCase):
 
         On the authentication path the instance can come from the per-process
         object cache, so anything another worker wrote meanwhile is newer than
-        what this instance holds. The revocation point is the one that matters:
-        putting an old value back would revive sessions someone had ended.
+        what this instance holds, and a full-row write would put it back.
         """
         _make_legacy(self.user, self.raw)
         stale = InteractiveUser.objects.all().get(pk=self.user.i_user.pk)
-        revoked_at = 4102444800
+        written_meanwhile = {"written_by": "another worker"}
         InteractiveUser.objects.all().filter(pk=stale.pk).update(
-            json_ext={revocation.NOT_BEFORE_KEY: revoked_at}
+            json_ext=written_meanwhile
         )
 
         self.assertTrue(stale.check_password(self.raw))
 
         row = _stored(self.user)
         self.assertTrue(row["password"].startswith("argon2$"))
-        self.assertEqual(_not_before(row), revoked_at)
+        self.assertEqual(row["json_ext"], written_meanwhile)
 
     def test_a_password_changed_meanwhile_is_not_replaced(self):
         """The rehash only replaces the hash it verified. A change committed
