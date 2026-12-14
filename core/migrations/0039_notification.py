@@ -11,9 +11,29 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name="Notification",
             fields=[
-                ("id", models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4,
+                        editable=False,
+                        primary_key=True,
+                        serialize=False,
+                    ),
+                ),
                 ("type", models.CharField(max_length=100)),
-                ("severity", models.CharField(choices=[("INFO", "Info"), ("SUCCESS", "Success"), ("WARNING", "Warning"), ("ERROR", "Error")], default="INFO", max_length=10)),
+                (
+                    "severity",
+                    models.CharField(
+                        choices=[
+                            ("INFO", "Info"),
+                            ("SUCCESS", "Success"),
+                            ("WARNING", "Warning"),
+                            ("ERROR", "Error"),
+                        ],
+                        default="INFO",
+                        max_length=10,
+                    ),
+                ),
                 ("title_key", models.CharField(max_length=255)),
                 ("message_key", models.CharField(max_length=255)),
                 ("message_params", models.JSONField(blank=True, default=dict)),
@@ -23,11 +43,31 @@ class Migration(migrations.Migration):
                 ("created_at", models.DateTimeField(auto_now_add=True)),
                 ("read_at", models.DateTimeField(blank=True, null=True)),
                 ("expires_at", models.DateTimeField(blank=True, null=True)),
-                ("recipient", models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name="notifications", to="core.user")),
+                (
+                    "recipient",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="notifications",
+                        to="core.user",
+                    ),
+                ),
             ],
             options={"ordering": ("created_at", "id")},
         ),
-        migrations.AddIndex(model_name="notification", index=models.Index(fields=["recipient", "read_at"], name="core_notif_recipient_read")),
-        migrations.AddIndex(model_name="notification", index=models.Index(fields=["recipient", "created_at"], name="core_notif_recipient_created")),
-        migrations.AddConstraint(model_name="notification", constraint=models.UniqueConstraint(condition=models.Q(("idempotency_key__isnull", False)), fields=("recipient", "idempotency_key"), name="core_notification_recipient_idempotency")),
+        migrations.AddIndex(
+            model_name="notification",
+            index=models.Index(fields=["recipient", "read_at"], name="core_notif_recipient_read"),
+        ),
+        migrations.AddIndex(
+            model_name="notification",
+            index=models.Index(fields=["recipient", "created_at"], name="core_notif_recipient_created"),
+        ),
+        migrations.AddConstraint(
+            model_name="notification",
+            constraint=models.UniqueConstraint(
+                condition=models.Q(("idempotency_key__isnull", False)),
+                fields=("recipient", "idempotency_key"),
+                name="core_notification_recipient_idempotency",
+            ),
+        ),
     ]

@@ -927,7 +927,9 @@ class OrderedDjangoFilterConnectionField(DjangoFilterConnectionField):
         return OrderedDjangoFilterConnectionField.orderBy(qs, args)
 
 
-class NotificationGQLType(DjangoObjectType):
+class NotificationGQLType(ScopedQuerysetMixin, DjangoObjectType):
+    """Row security (own, unexpired notifications) lives on Notification.get_queryset."""
+
     uuid = graphene.UUID(source="id", required=True)
 
     class Meta:
@@ -935,15 +937,6 @@ class NotificationGQLType(DjangoObjectType):
         interfaces = (graphene.relay.Node,)
         filter_fields = {"id": ["exact"], "type": ["exact"], "read_at": ["isnull"]}
         connection_class = ExtendedConnection
-
-    @classmethod
-    def get_queryset(cls, queryset, info):
-        user = info.context.user
-        if user.is_anonymous:
-            return queryset.none()
-        return queryset.filter(recipient=user).filter(
-            Q(expires_at__isnull=True) | Q(expires_at__gt=now())
-        )
 
 
 class MarkNotificationsRead(graphene.Mutation):
