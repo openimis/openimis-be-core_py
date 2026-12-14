@@ -644,6 +644,51 @@ If someone wants to grant a role the authority to see masked data, follow these 
 Now, users with this role will be able to see the original values of masked data even if they are marked as masked. To revert this option, simply move this permission from chosen permissions back to available permissions for the given role. 
 This will make the data appear in the masked way again.
 
+## Password hashing
+
+Interactive users' passwords are hashed with argon2id, using Django's
+`Argon2PasswordHasher` with a bounded cost pinned in `core.auth.passwords`:
+`time_cost=2`, `memory_cost=19456` (19 MiB), `parallelism=1`, the OWASP
+minimum. That is about 20 ms and one core per check. Django's own defaults
+(100 MiB and eight threads per check) are not used: every login and every HTTP
+Basic request by an interactive user pays the cost, and a burst of logins on a
+small multi-worker host would exhaust its memory. A hash written with other
+parameters is rewritten at its next verified login. Rows written before this
+hold a single `SHA256(password + salt)` in uppercase hex, which has no work
+factor; they keep authenticating and are upgraded as their owners log in.
+
+There is no migration and no offline rehash, because a legacy hash cannot be
+re-derived without the password. A legacy row is rewritten the first time its
+password verifies: at login, at the old-password check of a password change,
+and nowhere else. Only the hash column is written, so the salt, the revocation
+point and every other column are left as they are, and tokens already issued
+keep working.
+
+One thing does end: an existing Django admin session for that user. Django's
+session authentication hash covers the stored password, so the session is
+flushed on its next request and the user signs in again. It happens at most
+once per account, since the row is argon2 from then on. An account that never
+logs in again keeps its legacy hash and still authenticates with it.
+
+One key in the `core` module configuration keeps the legacy format for a
+deployment that needs it:
+
+```json
+{
+  "password_hasher": "argon2"
+}
+```
+
+| `password_hasher` | writes | rewrites a legacy row on login |
+|---|---|---|
+| `argon2` | argon2id (the default) | yes |
+| `sha256` | the legacy format | no |
+
+Both values verify both formats, so changing the key locks nobody out; an
+argon2 row is never rewritten back to the legacy format. An unknown value is
+refused when the configuration row is saved. Technical users are unaffected:
+they are Django users hashed by `PASSWORD_HASHERS`.
+
 ## Configuration options (can be changed via core.ModuleConfiguration)
 * auto_provisioning_user_group: assigned user group when REMOTE_USER
   user is auto-provisioned(default: "user")
@@ -673,6 +718,7 @@ This will make the data appear in the masked way again.
 * gql_mutation_delete_roles_perms: required rights to call deleteRole GraphQL Mutation (default: ["152104"])
 * gql_mutation_duplicate_roles_perms: required rights to call duplicateRole GraphQL Mutation (default: ["152105"])
 * gql_mutation_reset_second_factor_perms: required rights to call resetUserSecondFactor GraphQL Mutation (default: ["121705"])
+* password_hasher: how interactive users' passwords are stored - `"argon2"` (default; a legacy SHA256 row is rewritten the first time its password verifies) or `"sha256"` (the legacy format, kept as is; nothing is rewritten). Both values verify both formats. See "Password hashing" above.
 
 ### Optional notification push
 
