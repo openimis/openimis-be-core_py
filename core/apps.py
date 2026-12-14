@@ -155,6 +155,11 @@ DEFAULT_CFG = {
     # does not exist is refused rather than silently exempting everyone in it.
     "second_factor_policy": "optional",
     "second_factor_mandatory_roles": [],
+    # Who may still log in with an openIMIS password: "enabled" everyone (the
+    # default), "break_glass" only superusers and technical users - for a
+    # deployment whose identity provider authenticates everyone else -, or
+    # "disabled" only technical users. Read by core.auth.local_login.
+    "local_login": "enabled",
 }
 
 
@@ -217,6 +222,7 @@ class CoreConfig(AppConfig):
 
     second_factor_policy = None
     second_factor_mandatory_roles = []
+    local_login = None
 
     def _import_module(self, cfg, k):
         logger.info("import %s.%s" % (cfg["%s_module" % k], cfg["%s_package" % k]))
@@ -369,6 +375,9 @@ class CoreConfig(AppConfig):
 
         policy.load()
         register_validator(MODULE_NAME, policy.validate_configuration)
+        from core.auth import local_login
+
+        register_validator(MODULE_NAME, local_login.validate_configuration)
         register_reloader(MODULE_NAME, policy.reload_configuration)
 
         CoreConfig.password_reset_template = cfg["password_reset_template"]
