@@ -23,12 +23,15 @@ class CustomFilterWizardStorage:
         __FIELD: Identifies the first value of the final output tuple for building filters.
         __FILTER: Identifies the second value of the final output tuple for building filters.
         __VALUE: Identifies the third value of the final output tuple for building filters.
+        __OPTIONS: Optional fourth value of the output tuple (default None): the list of values a field
+                   accepts, each given as {"value": <code>, "label": <text>}.
     """
 
     __KEY_FOR_OBTAINING_CLASS = "class_reference"
     __FIELD = "field"
     __FILTER = "filter"
     __TYPE = "type"
+    __OPTIONS = "options"
 
     @classmethod
     def build_custom_filters_definition(
@@ -39,7 +42,7 @@ class CustomFilterWizardStorage:
         a registered custom filter wizard for the specified module name and object type.
 
         The output is a list of named tuples (from the collections package). Each named tuple is built
-        in the following format: <Type>(field=<str>, filter=<str>, type=<str>)
+        in the following format: <Type>(field=<str>, filter=<str>, type=<str>, options=<list or None>)
 
         Example named tuple: BenefitPlan(field='income', filter='lt, gte, icontains, exact', value='')
 
@@ -124,7 +127,8 @@ class CustomFilterWizardStorage:
     ) -> List[namedtuple]:
         wizard_filter_tuple_type = namedtuple(
             wizard_filter_class.get_type_of_object(),
-            [cls.__FIELD, cls.__FILTER, cls.__TYPE],
+            [cls.__FIELD, cls.__FILTER, cls.__TYPE, cls.__OPTIONS],
+            defaults=(None,),
         )
         tuple_list_result = wizard_filter_class.load_definition(
             wizard_filter_tuple_type, **kwargs

@@ -315,10 +315,16 @@ class ModulePermissionsListGQLType(graphene.ObjectType):
     module_perms_list = graphene.List(ModulePermissionGQLType)
 
 
+class CustomFilterFieldOptionGQLType(graphene.ObjectType):
+    value = graphene.String()
+    label = graphene.String()
+
+
 class CustomFilterOptionGQLType(graphene.ObjectType):
     field = graphene.String()
     filter = graphene.List(graphene.String)
     type = graphene.String()
+    options = graphene.List(CustomFilterFieldOptionGQLType)
 
 
 class CustomFilterGQLType(graphene.ObjectType):
