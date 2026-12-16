@@ -98,6 +98,8 @@ from core.gql_queries import (
     ModulePermissionGQLType,
     CustomFilterOptionGQLType,
     MaxLengthConstraintsGQLType,
+    UbaLinkTypeGQLType,
+    UserBusinessAccessGQLType,
 )
 from core.utils import (  # noqa: 401
     ExtendedConnection,
@@ -119,6 +121,7 @@ from core.models import (
     Role,
     RoleRight,
     ClaimAdmin,
+    UserBusinessAccess,
 )
 from core.services.roleServices import check_role_unique_name
 from core.services.userServices import check_user_unique_email
@@ -1064,6 +1067,22 @@ class Query(graphene.ObjectType):
         **row_filter_arguments(),
     )
 
+    user_business_access = OrderedDjangoFilterConnectionField(
+        UserBusinessAccessGQLType,
+        orderBy=graphene.List(of_type=graphene.String),
+        client_mutation_id=graphene.String(),
+        description="UserBusinessAccess links: everybody's with the UBA query right, "
+                    "otherwise the caller's own valid links",
+    )
+
+    uba_link_types = graphene.List(
+        UbaLinkTypeGQLType,
+        business_object_model=graphene.String(
+            required=False,
+            description="Restrict to the credentials usable on that '<app_label>.<model>'"),
+        description="The credentials a user may hold on a business object, from the module registry",
+    )
+
     interactiveUsers = OrderedDjangoFilterConnectionField(
         InteractiveUserGQLType,
         orderBy=graphene.List(of_type=graphene.String),
@@ -1568,6 +1587,34 @@ class Query(graphene.ObjectType):
 
         return gql_optimizer.query(query.filter(*filters), info)
 
+    def resolve_user_business_access(self, info, **kwargs):
+        """
+        The links of everybody, or one's own.
+
+        The query right gates the links of *other* users, which is an administration
+        act. Reading the credentials one holds is not: a client cannot tell what it may
+        offer without them, and they are the user's own data. So a user without the
+        right gets a read only view of their own valid links instead of a denial.
+        """
+        user = info.context.user
+        if not user.is_authenticated:
+            raise AuthenticationRequired()
+        if user.has_perms(CoreConfig.gql_query_user_business_access_perms):
+            return gql_optimizer.query(UserBusinessAccess.objects.all(), info)
+        # only the links that actually count: what the client sees is what grants
+        return gql_optimizer.query(UserBusinessAccess.filter_for_user(user), info)
+
+    def resolve_uba_link_types(self, info, business_object_model=None, **kwargs):
+        """
+        The registry itself: the codes the modules declared, carrying no data of anybody.
+        Any authenticated user may read it, a client needs it to label the credentials it
+        displays and to offer the ones a business object accepts.
+        """
+        if not info.context.user.is_authenticated:
+            raise AuthenticationRequired()
+        from core.uba_link_types import get_uba_link_types
+        return get_uba_link_types(business_object_model)
+
     def resolve_role_right(self, info, **kwargs):
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionError("Unauthorized")
@@ -1701,10 +1748,45 @@ class RoleBase:
     alt_language = graphene.String(required=False, max_length=50)
     is_system = graphene.Boolean(required=True)
     is_blocked = graphene.Boolean(required=True)
-    # field to save all chosen rights to the role
+    # field to save all chosen rights to the role, granted globally (RoleRight.uba = False)
     rights_id = graphene.List(graphene.Int, required=False)
+    # the rights granted only on the business objects the user is linked to through a
+    # UserBusinessAccess row (RoleRight.uba = True)
+    uba_rights_id = graphene.List(graphene.Int, required=False)
 
     system_role_id = graphene.Int(required=False)
+
+
+def distinct_rights(rights_id):
+    """Drop the duplicates of a right bag sent by the client (order kept)."""
+    return None if rights_id is None else list(dict.fromkeys(rights_id))
+
+
+def update_role_rights_bag(role, rights_id, uba, now):
+    """
+    Reset one of the two right bags of a role: `uba=False` is the global bag,
+    `uba=True` the one only granted on the business objects the user is linked to.
+    `rights_id` None means "leave that bag alone".
+    """
+    if rights_id is None:
+        return
+    RoleRight.objects.filter(
+        role_id=role.id, uba=uba, validity_to__isnull=True).update(validity_to=now)
+    for right_id in rights_id:
+        # only a row closed by this very call is reopened, so older history is left alone
+        role_right = RoleRight.objects.filter(
+            role_id=role.id, right_id=right_id, uba=uba, validity_to=now).first()
+        if role_right is None:
+            RoleRight.objects.create(
+                role_id=role.id,
+                right_id=right_id,
+                uba=uba,
+                audit_user_id=role.audit_user_id,
+                validity_from=now,
+            )
+        else:
+            role_right.validity_to = None
+            role_right.save()
 
 
 def update_or_create_role(data, user):
@@ -1716,55 +1798,41 @@ def update_or_create_role(data, user):
     if "client_mutation_label" in data:
         data.pop("client_mutation_label")
     role_uuid = data.pop("uuid") if "uuid" in data else None
-    rights_id = data.pop("rights_id") if "rights_id" in data else None
+    rights_id = distinct_rights(data.pop("rights_id", None))
+    uba_rights_id = distinct_rights(data.pop("uba_rights_id", None))
     if role_uuid:
         role = Role.objects.get(*Role.filter_validity(), uuid=role_uuid)
         role.save_history()
         [setattr(role, k, v) for k, v in data.items()]
         role.save()
-        if rights_id is not None:
-            # reset all role rights assigned to the chosen role
+        if rights_id is not None or uba_rights_id is not None:
             import datetime
 
             now = datetime.datetime.now()
-            role_rights_currently_assigned = RoleRight.objects.filter(role_id=role.id)
-            role_rights_currently_assigned.update(validity_to=now)
-            role_rights_currently_assigned = role_rights_currently_assigned.values_list(
-                "right_id", flat=True
-            )
-            for right_id in rights_id:
-                if right_id not in role_rights_currently_assigned:
-                    # create role right because it is a new role right
-                    RoleRight.objects.create(
-                        role_id=role.id,
-                        right_id=right_id,
-                        audit_user_id=role.audit_user_id,
-                        validity_from=now,
-                    )
-                else:
-                    # set date valid to - None
-                    role_right = RoleRight.objects.get(
-                        Q(role_id=role.id, right_id=right_id)
-                    )
-                    role_right.validity_to = None
-                    role_right.save()
+            # each bag is reset independently: a client that only sends rights_id
+            # leaves the UBA bag untouched
+            update_role_rights_bag(role, rights_id, uba=False, now=now)
+            update_role_rights_bag(role, uba_rights_id, uba=True, now=now)
             # the rights above were expired with a queryset update, which fires
             # no signal: invalidate once the new set is in place
             invalidate_role_rights(role.id)
     else:
         role = Role.objects.create(**data)
         # create role rights for that role if they were passed to mutation
-        if rights_id:
+        for uba, bag in ((False, rights_id), (True, uba_rights_id)):
+            if not bag:
+                continue
             [
                 RoleRight.objects.create(
                     **{
                         "role_id": role.id,
                         "right_id": right_id,
+                        "uba": uba,
                         "audit_user_id": role.audit_user_id,
                         "validity_from": data["validity_from"],
                     }
                 )
-                for right_id in rights_id
+                for right_id in bag
             ]
         if client_mutation_id:
             wait_for_mutation(client_mutation_id)
@@ -1784,7 +1852,8 @@ def duplicate_role(data, user):
     if "client_mutation_label" in data:
         data.pop("client_mutation_label")
     role_uuid = data.pop("uuid") if "uuid" in data else None
-    rights_id = data.pop("rights_id") if "rights_id" in data else None
+    rights_id = distinct_rights(data.pop("rights_id", None))
+    uba_rights_id = distinct_rights(data.pop("uba_rights_id", None))
     # get the current Role object to be duplicated
     role = Role.objects.get(*Role.filter_validity(), uuid=role_uuid)
     # copy Role to be dupliacated
@@ -1797,39 +1866,43 @@ def duplicate_role(data, user):
     duplicated_role.validity_from = now
     [setattr(duplicated_role, k, v) for k, v in data.items()]
     duplicated_role.save()
-    if rights_id:
-        # reset all role rights assigned to the chosen role
-        role_rights_currently_assigned = RoleRight.objects.filter(role_id=role.id)
-        role_rights_currently_assigned = role_rights_currently_assigned.values_list(
-            "right_id", flat=True
-        )
-        for right_id in rights_id:
-            validity_from = now
-            if right_id in role_rights_currently_assigned:
-                # role right exist - we can assign validity_from from old entity
-                validity_from = role.validity_from
-            # create role right for duplicate role
-            RoleRight.objects.create(
-                **{
-                    "role_id": duplicated_role.id,
-                    "right_id": right_id,
-                    "audit_user_id": duplicated_role.audit_user_id,
-                    "validity_from": validity_from,
-                }
-            )
-    else:
-        role_rights_currently_assigned = RoleRight.objects.filter(role_id=role.id)
-        [
-            RoleRight.objects.create(
-                **{
-                    "role_id": duplicated_role.id,
-                    "right_id": role_right.right_id,
-                    "audit_user_id": duplicated_role.audit_user_id,
-                    "validity_from": now,
-                }
-            )
-            for role_right in role_rights_currently_assigned
-        ]
+    for uba, bag in ((False, rights_id), (True, uba_rights_id)):
+        if bag:
+            # the bag passed to the mutation replaces the duplicated role's one
+            role_rights_currently_assigned = RoleRight.objects.filter(
+                role_id=role.id, uba=uba, validity_to__isnull=True
+            ).values_list("right_id", flat=True)
+            for right_id in bag:
+                validity_from = now
+                if right_id in role_rights_currently_assigned:
+                    # role right exist - we can assign validity_from from old entity
+                    validity_from = role.validity_from
+                # create role right for duplicate role
+                RoleRight.objects.create(
+                    **{
+                        "role_id": duplicated_role.id,
+                        "right_id": right_id,
+                        "uba": uba,
+                        "audit_user_id": duplicated_role.audit_user_id,
+                        "validity_from": validity_from,
+                    }
+                )
+        else:
+            # nothing passed for that bag, copy it from the duplicated role
+            [
+                RoleRight.objects.create(
+                    **{
+                        "role_id": duplicated_role.id,
+                        "right_id": role_right.right_id,
+                        "uba": uba,
+                        "audit_user_id": duplicated_role.audit_user_id,
+                        "validity_from": now,
+                    }
+                )
+                for role_right in RoleRight.objects.filter(
+                    role_id=role.id, uba=uba, validity_to__isnull=True
+                )
+            ]
 
     if client_mutation_id:
         wait_for_mutation(client_mutation_id)
@@ -1971,8 +2044,10 @@ class DuplicateRoleMutation(OpenIMISMutation):
         alt_language = graphene.String(required=False, max_length=50)
         is_system = graphene.Boolean(required=True)
         is_blocked = graphene.Boolean(required=True)
-        # field to save all chosen rights to the role
+        # field to save all chosen rights to the role, granted globally (RoleRight.uba = False)
         rights_id = graphene.List(graphene.Int, required=False)
+        # rights granted only through a UserBusinessAccess link (RoleRight.uba = True)
+        uba_rights_id = graphene.List(graphene.Int, required=False)
 
     @classmethod
     def async_mutate(cls, user, **data):

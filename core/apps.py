@@ -71,6 +71,16 @@ DJANGO_PERMS = {
         "update": ("core.change_claimadmin", 121603),
         "delete": ("core.delete_claimadmin", 121604),
     },
+    # Administering the UserBusinessAccess links of other users (core/docs/uba.md).
+    # 1225xx: 1217xx is the user, 1218xx the payer, 1219xx location and 1221xx
+    # medical; no module declares a 1225xx right. Reading one's own links needs no
+    # right. Granted to the roles that administer users by migration 0043.
+    "userBusinessAccess": {
+        "query": ("core.view_userbusinessaccess", 122501),
+        "create": ("core.add_userbusinessaccess", 122502),
+        "update": ("core.change_userbusinessaccess", 122503),
+        "delete": ("core.delete_userbusinessaccess", 122504),
+    },
     # Not a model: unmasking is a capability, so there is no django model permission to
     # line it up with. The name is a placeholder until it gets a home.
     "maskedData": {
@@ -113,6 +123,10 @@ _PERM_CFG = {
     "gql_mutation_delete_claim_administrator_perms": ("claimAdministrator", "delete"),
     "gql_query_enable_viewing_masked_data_perms": ("maskedData", "query"),
     "gql_query_scheduled_jobs_perms": ("scheduledJob", "query"),
+    "gql_query_user_business_access_perms": ("userBusinessAccess", "query"),
+    "gql_mutation_create_user_business_access_perms": ("userBusinessAccess", "create"),
+    "gql_mutation_update_user_business_access_perms": ("userBusinessAccess", "update"),
+    "gql_mutation_delete_user_business_access_perms": ("userBusinessAccess", "delete"),
 }
 
 RIGHTS = RightsDeclaration(MODULE_NAME, DJANGO_PERMS, _PERM_CFG)
@@ -213,6 +227,10 @@ class CoreConfig(AppConfig):
 
     gql_query_enable_viewing_masked_data_perms = RIGHTS.perms("maskedData", "query")
     gql_query_scheduled_jobs_perms = RIGHTS.perms("scheduledJob", "query")
+    gql_query_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "query")
+    gql_mutation_create_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "create")
+    gql_mutation_update_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "update")
+    gql_mutation_delete_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "delete")
     csrf_protect_login = None
 
     second_factor_policy = None
@@ -337,6 +355,17 @@ class CoreConfig(AppConfig):
         get_commands()["createsuperuser"] = MODULE_NAME
 
     def ready(self):
+        # Before any app's migrations: a migration (or a receiver) that reads role
+        # rights through the live RoleRight model needs tblRoleRight.UBA, which
+        # migrate would otherwise add only when it reaches core's own migration.
+        from django.db.models.signals import pre_migrate
+        from .migration_guards import ensure_roleright_uba_column_pre_migrate
+
+        pre_migrate.connect(
+            ensure_roleright_uba_column_pre_migrate,
+            sender=self,
+            dispatch_uid="core_ensure_roleright_uba_column",
+        )
         from .gql.lenient_scalars import register_lenient_number_variables
         from .gql.relation_fields import register_relation_converters
 
