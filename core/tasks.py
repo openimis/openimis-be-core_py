@@ -50,27 +50,18 @@ def openimis_mutation_async(mutation_id, module, class_name):
                 translation.activate(lang.code)
             else:
                 translation.activate(lang)
-        # The module's before_mutating receivers run here, in the transaction
-        # of async_mutate, rather than in the request that queued this job:
-        # see OpenIMISMutation.run_in_transaction. They are bound when the
-        # GraphQL schema is built, which a worker does not do on its own.
+        # The mutation runs through the same code as the synchronous path
+        # (OpenIMISMutation.run_mutation): mutation_extensions is dropped
+        # before async_mutate, the module's before_mutating receivers run in
+        # the transaction of async_mutate, and after_mutating is sent once the
+        # outcome is recorded. Those receivers are bound when the GraphQL
+        # schema is built, which a worker does not do on its own.
         _load_graphql_schema()
-        signal_data = json.loads(mutation.json_content)
-        error_messages = mutation_class.run_in_transaction(
+        mutation_class.run_mutation(
             mutation.user,
-            mutation.id,
-            signal_data,
-            mutation_class.coerce_mutation_data(json.loads(mutation.json_content)),
+            mutation,
+            json.loads(mutation.json_content),
         )
-        if not error_messages:
-            mutation.mark_as_successful()
-        else:
-            logger.debug(f"error :{error_messages}")
-            try:
-                error = json.dumps(error_messages)
-            except Exception:
-                error = str(error_messages)
-            mutation.safe_mark_as_failed(error)
         return "OK"
     except Exception as exc:
         if mutation:

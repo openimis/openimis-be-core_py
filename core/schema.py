@@ -450,6 +450,100 @@ class OpenIMISMutation(graphene.relay.ClientIDMutation):
                 transaction.set_rollback(True)
         return messages
 
+    @classmethod
+    def run_mutation(cls, user, mutation_log, data):
+        """
+        Run the mutation and record its outcome: the part shared by the
+        synchronous path (mutate_and_get_payload) and the async worker
+        (core.tasks.openimis_mutation_async), so both send the same signals,
+        with the same arguments, at the same points.
+
+        1. coerce the input and drop `mutation_extensions`, which is meant for
+           the signal receivers and never reaches async_mutate;
+        2. before_mutating + async_mutate, in one transaction
+           (run_in_transaction);
+        3. an autogenerate mutation's result is merged into `data`;
+        4. the mutation log is marked successful or failed;
+        5. after_mutating is sent, with the error messages, whatever the
+           outcome.
+
+        The validate signals are not sent here: they run in the request, before
+        the mutation is queued.
+
+        :param user: the user the mutation runs as (core.User)
+        :param mutation_log: the MutationLog of this mutation
+        :param data: the mutation input as the signal receivers expect it,
+                     `mutation_extensions` included. It is updated in place
+                     with the result of an autogenerate mutation.
+        :return: whatever async_mutate returned, None if it raised
+        """
+        messages = None
+        logger.debug("[OpenIMISMutation %s] mutating...", mutation_log.id)
+        try:
+            mutation_data = cls.coerce_mutation_data(
+                json.loads(json.dumps(data, cls=OpenIMISJSONEncoder))
+            )
+            mutation_data.pop("mutation_extensions", None)
+            messages = cls.run_in_transaction(user, mutation_log.id, data, mutation_data)
+            # TODO this code is necessary for autogenerate functionality to work
+            # TODO General mutation code should be reworked
+            if mutation_data.get("autogenerate", False) and isinstance(messages, Dict):
+                data.update(messages)
+                error_messages = None
+            else:
+                error_messages = messages
+            if not error_messages:
+                logger.debug(
+                    "[OpenIMISMutation %s] marked as successful",
+                    mutation_log.id,
+                )
+                mutation_log.mark_as_successful()
+            else:
+                exceptions = [
+                    message.pop("exc")
+                    for message in error_messages
+                    if isinstance(message, dict) and "exc" in message
+                ]
+                try:
+                    errors_json = json.dumps(error_messages)
+                except (TypeError, ValueError):
+                    errors_json = str(error_messages)
+                logger.error(
+                    "[OpenIMISMutation %s] marked as failed: %s",
+                    mutation_log.id,
+                    errors_json,
+                )
+                for exc in exceptions:
+                    logger.error(
+                        "[OpenIMISMutation %s] Exception:",
+                        mutation_log.id,
+                        exc_info=exc,
+                    )
+                mutation_log.safe_mark_as_failed(errors_json)
+        except Exception as exc:
+            logger.error("async_mutate threw an exception. It should have gotten this far.", exc_info=exc)
+            # the after_mutating receivers expect a list of messages,
+            # not the exception itself
+            error_messages = [
+                {"message": f"The mutation threw a {type(exc).__name__}"}
+            ]
+            # Record the failure of the mutation but don't include details for security reasons
+            mutation_log.safe_mark_as_failed(
+                f"The mutation threw a {type(exc)}, check logs for details")
+        logger.debug(
+            "[OpenIMISMutation %s] send post mutation signal", mutation_log.id
+        )
+        signal_mutation_module_after_mutating[cls._mutation_module].send(
+            sender=cls,
+            mutation_log_id=mutation_log.id,
+            data=data,
+            user=user,
+            mutation_module=cls._mutation_module,
+            mutation_class=cls.__name__,
+            error_messages=error_messages,
+        )
+        return messages
+
     @staticmethod
     def _is_failure(messages, mutation_data):
         """
@@ -584,74 +678,10 @@ class OpenIMISMutation(graphene.relay.ClientIDMutation):
                     mutation_log.id, cls._mutation_module, cls.__name__
                 )
             else:
-                logger.debug("[OpenIMISMutation %s] mutating...", mutation_log.id)
-                try:
-                    # mutation_data = data.copy()
-                    mutation_data = cls.coerce_mutation_data(
-                        json.loads(json.dumps(data, cls=OpenIMISJSONEncoder))
-                    )  # data.copy()
-                    mutation_data.pop("mutation_extensions", None)
-                    messages = cls.run_in_transaction(
-                        info.context.user if info.context and info.context.user else None,
-                        mutation_log.id,
-                        data,
-                        mutation_data,
-                    )
-                    # TODO this code is necessary for autogenerate functionality to work
-                    # TODO General mutation code should be reworked
-                    if mutation_data.get("autogenerate", False) and isinstance(
-                        messages, Dict
-                    ):
-                        data.update(messages)
-                        error_messages = None
-                    else:
-                        error_messages = messages
-                    if not error_messages:
-                        logger.debug(
-                            "[OpenIMISMutation %s] marked as successful",
-                            mutation_log.id,
-                        )
-                        mutation_log.mark_as_successful()
-                    else:
-                        exceptions = [
-                            message.pop("exc")
-                            for message in error_messages
-                            if "exc" in message
-                        ]
-                        errors_json = json.dumps(error_messages)
-                        logger.error(
-                            "[OpenIMISMutation %s] marked as failed: %s",
-                            mutation_log.id,
-                            errors_json,
-                        )
-                        for exc in exceptions:
-                            logger.error(
-                                "[OpenIMISMutation %s] Exception:",
-                                mutation_log.id,
-                                exc_info=exc,
-                            )
-                        mutation_log.mark_as_failed(errors_json)
-                except Exception as exc:
-                    logger.error("async_mutate threw an exception. It should have gotten this far.", exc_info=exc)
-                    # the after_mutating receivers expect a list of messages,
-                    # not the exception itself
-                    error_messages = [
-                        {"message": f"The mutation threw a {type(exc).__name__}"}
-                    ]
-                    # Record the failure of the mutation but don't include details for security reasons
-                    mutation_log.safe_mark_as_failed(
-                        f"The mutation threw a {type(exc)}, check logs for details")
-                logger.debug(
-                    "[OpenIMISMutation %s] send post mutation signal", mutation_log.id
-                )
-                signal_mutation_module_after_mutating[cls._mutation_module].send(
-                    sender=cls,
-                    mutation_log_id=mutation_log.id,
-                    data=data,
-                    user=info.context.user,
-                    mutation_module=cls._mutation_module,
-                    mutation_class=cls.__name__,
-                    error_messages=error_messages,
+                messages = cls.run_mutation(
+                    info.context.user if info.context and info.context.user else None,
+                    mutation_log,
+                    data,
                 )
         except Exception as exc:
             logger.error(
