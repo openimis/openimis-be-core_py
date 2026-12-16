@@ -37,6 +37,7 @@ from core.services import (
     change_user_password,
     reset_user_password,
     set_user_password,
+    SelfServicePasswordResetDisabled,
     sign_out_everywhere,
     open_admin_session,
     wait_for_mutation,
@@ -2597,6 +2598,13 @@ class ResetPasswordMutation(graphene.relay.ClientIDMutation):
         try:
             reset_user_password(info.context, username)
             return ResetPasswordMutation(success=True)
+        except SelfServicePasswordResetDisabled:
+            # The same answer for every username: it must not tell whether the
+            # account exists.
+            return ResetPasswordMutation(
+                success=False,
+                error=gettext_lazy("Self-service password reset is disabled."),
+            )
         except Exception as exc:
             logger.exception(exc)
             return ResetPasswordMutation(
@@ -2632,6 +2640,11 @@ class SetPasswordMutation(graphene.relay.ClientIDMutation):
             check_lockout(request)
             set_user_password(info.context, username, token, new_password)
             return SetPasswordMutation(success=True)
+        except SelfServicePasswordResetDisabled:
+            return SetPasswordMutation(
+                success=False,
+                error=gettext_lazy("Self-service password reset is disabled."),
+            )
         except GraphQLError as gql_error:
             logger.exception(gql_error)
             return SetPasswordMutation(

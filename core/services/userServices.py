@@ -5,7 +5,7 @@ from gettext import gettext as _
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.mail import send_mail, BadHeaderError
 from django.template import loader
 from django.utils.http import urlencode
@@ -306,7 +306,38 @@ def change_user_password(
     user_to_update.save()
 
 
+class SelfServicePasswordResetDisabled(PermissionDenied):
+    """Self-service password recovery is switched off for this deployment.
+
+    Raised before any account lookup, so the refusal is the same whether the
+    account exists or not.
+    """
+
+    message = "Self-service password reset is disabled"
+
+    def __init__(self, *args):
+        super().__init__(*(args or (self.message,)))
+
+
+def self_service_password_reset_allowed():
+    """Whether `resetPassword` and the token path of `setPassword` are open.
+
+    Read from `CoreConfig.allow_self_service_password_reset` (module
+    configuration `allow_self_service_password_reset`, default True). It does
+    not affect `change_user_password`: a user changing their own password with
+    the old one, or an administrator changing someone else's, still works.
+    """
+    return bool(CoreConfig.allow_self_service_password_reset)
+
+
+def _refuse_self_service_reset_if_disabled():
+    if not self_service_password_reset_allowed():
+        logger.info("Self-service password reset refused: disabled by configuration")
+        raise SelfServicePasswordResetDisabled()
+
+
 def set_user_password(request, username, token, password):
+    _refuse_self_service_reset_if_disabled()
     user = User.objects.get(username=username)
     if default_token_generator.check_token(user, token):
         user.set_password(password)
@@ -386,6 +417,7 @@ def check_user_unique_email(user_email):
 
 
 def reset_user_password(request, username):
+    _refuse_self_service_reset_if_disabled()
     user = User.objects.filter(
         Q(username=username) | Q(i_user__email=username),
         *User.filter_validity(),
@@ -404,7 +436,9 @@ def reset_user_password(request, username):
 
     token = default_token_generator.make_token(user)
     try:
-        logger.info(f"Send mail to reset password for {user} with token '{token}'")
+        # Never log the token, nor anything containing it (the reset URL, the
+        # rendered message): whoever reads the logs could take over the account.
+        logger.info("Sending a password reset email to user %s", user.username)
         params = urlencode({"token": token})
         reset_url = f"{settings.FRONTEND_URL}/set_password?{params}"
         message = loader.render_to_string(
@@ -414,7 +448,6 @@ def reset_user_password(request, username):
                 "user": user,
             },
         )
-        logger.debug("Message sent: %s" % message)
         email_to_send = send_mail(
             subject="[OpenIMIS] Reset Password",
             message=message,
