@@ -122,6 +122,29 @@ django_perms = RIGHTS.django_perm_names
 require = RIGHTS.require
 configured_perms = RIGHTS.configured
 
+
+def config_bool(value, default=False):
+    """A module configuration flag as a bool.
+
+    Values saved in `ModuleConfiguration` are often strings ("True", "false"),
+    and `bool("False")` is True, so they are parsed rather than cast. None means
+    "not configured" and gives `default`.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off", ""):
+        return False
+    logger.warning("core: unreadable boolean %r in module configuration, using %s", value, default)
+    return default
+
+
 DEFAULT_CFG = {
     "username_code_length": "12",  # cannot be bigger than 50 unless modified length limit
     "username_changeable": True,
@@ -141,6 +164,13 @@ DEFAULT_CFG = {
         ).lower() == "prod" else "False"
     ),
     "password_reset_template": "password_reset.txt",
+    # Self-service password recovery: the `resetPassword` mutation (an email
+    # with a reset token) and the token path of `setPassword`. True keeps the
+    # historical behaviour. A deployment whose policy forbids any self-service
+    # reset route sets it to False; a password is then only changed by the user
+    # (old password required) or by an administrator. Accepts a bool or the
+    # strings "True" / "False".
+    "allow_self_service_password_reset": True,
     "currency": "$",
     "fields_controls_user": {},
     "fields_controls_eo": {},
@@ -165,6 +195,7 @@ class CoreConfig(AppConfig):
     username_changeable = True
     age_of_majority = 18
     password_reset_template = "password_reset.txt"
+    allow_self_service_password_reset = True
 
     # Pre-`ready()` placeholders for every _PERM_CFG key, so `CoreConfig.<key>` exists
     # (and denies nothing by accident) before the config is loaded. Declared explicitly
@@ -319,6 +350,9 @@ class CoreConfig(AppConfig):
 
     def _configure_permissions(self, cfg):
         CoreConfig.csrf_protect_login = cfg["csrf_protect_login"]
+        CoreConfig.allow_self_service_password_reset = config_bool(
+            cfg.get("allow_self_service_password_reset"), default=True
+        )
 
         CoreConfig.fields_controls_user = cfg["fields_controls_user"]
         CoreConfig.fields_controls_eo = cfg["fields_controls_eo"]
