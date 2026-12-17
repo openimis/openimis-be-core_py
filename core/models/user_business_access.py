@@ -172,7 +172,7 @@ class UserBusinessAccess(OpenIMISBusinessModel):
     )
     content_object = GenericForeignKey('content_type', 'object_id')
     link_type = models.CharField(
-        max_length=36,
+        max_length=64,
         null=False,
         blank=True
     )

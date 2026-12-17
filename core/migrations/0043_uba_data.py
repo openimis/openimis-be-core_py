@@ -57,7 +57,7 @@ def remove_uba_rights(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('core', '0042_roleright_uba'),
+        ('core', '0042_uba_schema'),
     ]
 
     operations = [

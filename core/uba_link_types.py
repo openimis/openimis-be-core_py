@@ -51,9 +51,9 @@ LOCATION_PARAMS = {
 
 _REGISTRY = {}
 
-# UserBusinessAccess.link_type is a CharField(max_length=36): a longer code could be
+# UserBusinessAccess.link_type is a CharField(max_length=64): a longer code could be
 # registered but never stored.
-MAX_CODE_LENGTH = 36
+MAX_CODE_LENGTH = 64
 
 # The wildcard a caller passes instead of enumerating the codes, "every registered link
 # type". Spelled as a code so that the selection stays a plain list of codes, whatever it

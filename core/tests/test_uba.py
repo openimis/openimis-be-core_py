@@ -99,7 +99,7 @@ class UbaLinkTypeRegistryTest(RegistryMixin, TestCase):
         self.assertIn((LINK, "Accountant"), uba_link_type_choices("core.officer"))
 
     def test_bad_codes_are_refused(self):
-        for code in ("", "   ", "X" * 37, "core.view_user", "101101"):
+        for code in ("", "   ", "X" * 65, "core.view_user", "101101"):
             with self.subTest(code=code), self.assertRaises(ValueError):
                 register_uba_link_type(code)
 
@@ -539,7 +539,7 @@ class UbaAdministrationRightsMigrationTest(TestCase):
     def test_rights_follow_the_user_rights_and_the_run_is_idempotent(self):
         import importlib
 
-        migration = importlib.import_module("core.migrations.0043_uba_rights_for_user_roles")
+        migration = importlib.import_module("core.migrations.0043_uba_data")
         role = create_test_role_with_rights(name="UBA user admin", rights=[121701, 121703])
         migration.add_uba_rights(django_apps, None)
         migration.add_uba_rights(django_apps, None)
