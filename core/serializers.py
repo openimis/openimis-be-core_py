@@ -97,7 +97,11 @@ class InteractiveUserSerializer(serializers.ModelSerializer):
             "last_name",
             "other_names",
             "health_facility_id",
+            # `rights` is the global bag only; `uba_rights` the rights granted solely on
+            # the business objects the user holds a UserBusinessAccess link on
+            # (docs/uba.md). A client needing the union merges them itself.
             "rights",
+            "uba_rights",
             "email",
             "phone",
             "has_password",

@@ -8,9 +8,11 @@ from core.cache_control import (
     get_claim_admin_flag,
     get_officer_flag,
     get_user_rights,
+    get_user_uba_rights,
     set_claim_admin_flag,
     set_officer_flag,
     set_user_rights,
+    set_user_uba_rights,
 )
 from django.apps import apps
 from django.conf import settings
@@ -35,7 +37,7 @@ from .versioned_model import VersionedModel
 from .openimis_model import OpenIMISMigrationModel, OpenIMISHistoryMixin  # , OpenIMISModel
 from core.utils import to_list_permissions
 from rest_framework.exceptions import AuthenticationFailed
-from core.access import evaluate_access_requirements, has_role_perms
+from core.access import has_business_access_perms, has_role_perms
 # Safe at module level: core.auth.revocation reaches models through
 # apps.get_model, so importing it here is not a cycle.
 from core.auth import revocation
@@ -235,6 +237,13 @@ class RoleRight(VersionedModel):
         Role, models.DO_NOTHING, db_column="RoleID", related_name="rights"
     )
     right_id = models.IntegerField(db_column="RightID")
+    uba = models.BooleanField(
+        db_column="UBA",
+        default=False,
+        help_text="False: the right is in the global bag, it is granted everywhere. "
+                  "True: the right is granted only on the instances the user has a "
+                  "UserBusinessAccess link on, it never appears in the global bag.",
+    )
     audit_user_id = models.IntegerField(db_column="AuditUserId", blank=True, null=True)
 
     @classmethod
@@ -257,6 +266,15 @@ class RoleRight(VersionedModel):
         managed = True
         app_label = 'core'
         db_table = "tblRoleRight"
+        # a role carries a right at most once per bag; the history rows (validity_to
+        # set) are not concerned
+        constraints = [
+            models.UniqueConstraint(
+                fields=["role", "right_id", "uba"],
+                condition=models.Q(validity_to__isnull=True),
+                name="rolerigh_unique_valid_role_right_uba",
+            )
+        ]
 
 
 class InteractiveUser(OpenIMISMigrationModel):
@@ -357,26 +375,49 @@ class InteractiveUser(OpenIMISMigrationModel):
         else:
             raise AttributeError("Cannot set is_superuser: no associated User found")
 
+    def _role_right_ids(self, uba):
+        """Right ids carried by the valid roles of this user, in one bag."""
+        return sorted({
+            int(right_id)
+            for right_id in RoleRight.filter_queryset()
+            .filter(
+                uba=uba,
+                role_id__in=[
+                    r.role_id
+                    for r in UserRole.filter_queryset().filter(user_id=self.id)
+                ],
+            )
+            .values_list("right_id", flat=True)
+        })
+
     @property
     def rights(self):
+        """
+        The global bag: rights granted everywhere. The rights a role carries with
+        `RoleRight.uba = True` are deliberately not part of it, see `uba_rights`.
+        """
         rights = get_user_rights(self.id)
         if rights:
             return rights
         if self.is_superuser:
             rights = to_list_permissions()
         else:
-            rights = [
-                int(rr.right_id)
-                for rr in RoleRight.filter_queryset()
-                .filter(
-                    role_id__in=[
-                        r.role_id
-                        for r in UserRole.filter_queryset().filter(user_id=self.id)
-                    ]
-                )
-                .distinct()
-            ]
+            rights = self._role_right_ids(uba=False)
         set_user_rights(self.id, rights)
+        return rights
+
+    @property
+    def uba_rights(self):
+        """
+        The UBA bag: rights the user does not hold globally, granted solely on the
+        business objects reached through a valid UserBusinessAccess link. Disjoint
+        from `rights` for any right the roles do not also grant globally.
+        """
+        rights = get_user_uba_rights(self.id)
+        if rights is not None:
+            return rights
+        rights = [] if self.is_superuser else self._role_right_ids(uba=True)
+        set_user_uba_rights(self.id, rights)
         return rights
 
     @property
@@ -858,11 +899,16 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
     Args:
         perm_list (list): A list of permission strings to check against the user's rights.
             If empty, the method will return True (no permissions required).
-        access_requirements (list, optional): Business access fallback using the same
-            format as ``check_authentication``:
-            ``[['app_label.modelname', object_id]]`` or
-            ``[['app_label.modelname', object_id, [perm_ids...]]]``.
-            When standard permissions fail, any matching requirement grants access.
+        access_requirements (list, optional): Business access fallback (the "business
+            map", see ``core.access.ACCESS_REQUIREMENT_FORMAT``), one map or a list:
+            ``['app_label.modelname', object_ref]`` or
+            ``['app_label.modelname' or None, object_ref, link_type or [link_types]]``,
+            object_ref being the primary key or uuid of the object. When the global bag
+            fails, a right is still granted if it is in the user's UBA bag
+            (``RoleRight.uba = True``) and the user holds a valid UserBusinessAccess
+            link on one of the objects, under one of the demanded link types.
+            Deprecated: ``['app_label.modelname', object_id, [perm_ids...]]``, where
+            those rights held globally plus any link on the object grant access.
         list_evaluation_or (bool, optional): Determines how permissions in perm_list are evaluated.
             - If True: User must have at least one permission from perm_list (OR logic).
             - If False: User must have all permissions from perm_list (AND logic).
@@ -877,18 +923,23 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
         - Business access checking only occurs if standard permissions fail
           and access_requirements is provided.
         - The method uses UserBusinessAccess to verify time-bound access to specific
-          business objects.
+          business objects (``core.access.has_business_access_perms``).
     """
     def has_perms(self, perm_list, obj=None, access_requirements=None, list_evaluation_or=True):
         if not perm_list and not access_requirements:
             return True
-        has_perm = has_role_perms(self, perm_list, list_evaluation_or=list_evaluation_or)
+        if isinstance(perm_list, str):
+            perm_list = [perm_list]
+        has_perm = bool(perm_list) and has_role_perms(
+            self, perm_list, list_evaluation_or=list_evaluation_or
+        )
         # once we use django user super().has_perm(perm_list, obj)
         if not has_perm and access_requirements:
-            has_perm = evaluate_access_requirements(
+            has_perm = has_business_access_perms(
                 self,
+                perm_list,
                 access_requirements,
-                match_all=False,
+                list_evaluation_or=list_evaluation_or,
             )
 
         return has_perm

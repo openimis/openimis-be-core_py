@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.models import Group, Permission
 from django_otp.plugins.otp_static.models import StaticDevice
@@ -8,6 +9,7 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.translation import gettext_lazy as _
 from core.models import UserBusinessAccess
+from core.uba_link_types import uba_link_type_choices
 from core.cache_control import (
     UnknownCacheAliasError,
     flush_caches,
@@ -34,12 +36,34 @@ admin.site.register(Permission)
 admin.site.register(Group, GroupAdmin)
 
 
+class UbaLinkTypeListFilter(admin.SimpleListFilter):
+    """Filter on the registered link types rather than on the raw codes stored in rows."""
+    title = "link type"
+    parameter_name = "link_type"
+
+    def lookups(self, request, model_admin):
+        return uba_link_type_choices()
+
+    def queryset(self, request, queryset):
+        return queryset.filter(link_type=self.value()) if self.value() else queryset
+
+
 @admin.register(UserBusinessAccess)
 class UserBusinessAccessAdmin(admin.ModelAdmin):
     list_display = ['user', 'link_type', 'content_type', 'object_id', 'date_valid_from', 'date_valid_to', 'active']
-    list_filter = ['link_type', 'content_type', 'active']
+    list_filter = [UbaLinkTypeListFilter, 'content_type', 'active']
     search_fields = ['user__username', 'object_id']
     raw_id_fields = ['user', 'content_type']
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        """
+        Turn link_type into a picker fed by the registry (core.uba_link_types). Done
+        here rather than with `choices` on the model field: a module registering a new
+        type would otherwise make makemigrations emit a migration.
+        """
+        if db_field.name == "link_type":
+            kwargs["widget"] = forms.Select(choices=[("", "---------")] + uba_link_type_choices())
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
 
 
 def cache_flush_view(request):

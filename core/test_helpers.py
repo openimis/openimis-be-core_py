@@ -8,6 +8,7 @@ from core.models import (
     Language,
     Role,
     RoleRight,
+    UserBusinessAccess,
 )
 from django.core.cache import cache
 from core.models.openimis_graphql_test_case import openIMISGraphQLTestCase
@@ -1066,3 +1067,45 @@ def assert_row_filters(test, model, queryset, user, live, deleted, default_hides
     test.assertEqual({live}, pks(validity=Validity.LIVE))
     test.assertEqual({deleted}, pks(validity=Validity.DELETED_NOW))
     test.assertEqual({live, deleted}, pks(validity=Validity.ALL))
+
+
+def create_test_role_with_rights(name="TestUbaRole", rights=None, uba_rights=None, custom_props=None):
+    """
+    A role with its two right bags given as right ids: `rights` are global
+    (RoleRight.uba = False), `uba_rights` are only granted on the business objects
+    the user is linked to through a UserBusinessAccess row (RoleRight.uba = True).
+    """
+    role = Role.objects.create(
+        **{
+            "name": name,
+            "is_system": 0,
+            "is_blocked": False,
+            "audit_user_id": -1,
+            **(custom_props or {}),
+        }
+    )
+    for uba, bag in ((False, rights), (True, uba_rights)):
+        for right_id in (bag or []):
+            RoleRight.objects.create(
+                role=role, right_id=int(right_id), uba=uba, audit_user_id=-1,
+            )
+    cache.clear()
+    return role
+
+
+def create_test_user_business_access(user, business_object, link_type, custom_props=None):
+    """
+    Link a user to a business object under a credential, `link_type` being a code
+    registered through `core.uba_link_types` (not an openIMIS role).
+    """
+    from django.contrib.contenttypes.models import ContentType
+
+    return UserBusinessAccess.objects.create(
+        **{
+            "user": user,
+            "link_type": link_type,
+            "content_type": ContentType.objects.get_for_model(business_object),
+            "object_id": str(business_object.pk),
+            **(custom_props or {}),
+        }
+    )

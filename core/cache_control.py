@@ -233,6 +233,9 @@ def cache_delete_many(keys, alias="default"):
 # ---------------------------------------------------------------------------
 
 RIGHTS_KEY = "rights_{}"
+# The UBA bag (RoleRight.uba = True): rights granted only on the business objects
+# the user holds a UserBusinessAccess link on. Cached and dropped with RIGHTS_KEY.
+UBA_RIGHTS_KEY = "uba_rights_{}"
 OFFICER_KEY = "user_eo_{}"
 CLAIM_ADMIN_KEY = "user_ca_{}"
 
@@ -245,17 +248,27 @@ def set_user_rights(user_id, rights):
     return cache_set(RIGHTS_KEY.format(user_id), rights)
 
 
+def get_user_uba_rights(user_id):
+    return cache_get(UBA_RIGHTS_KEY.format(user_id))
+
+
+def set_user_uba_rights(user_id, rights):
+    return cache_set(UBA_RIGHTS_KEY.format(user_id), rights)
+
+
 def invalidate_user_rights(user_id):
-    """Drop the cached rights of one interactive user."""
+    """Drop the cached rights (both bags) of one interactive user."""
     if user_id is None:
         return
-    cache_delete_many([RIGHTS_KEY.format(user_id)])
+    cache_delete_many([RIGHTS_KEY.format(user_id), UBA_RIGHTS_KEY.format(user_id)])
 
 
 def invalidate_users_rights(user_ids):
-    """Drop the cached rights of several interactive users."""
+    """Drop the cached rights (both bags) of several interactive users."""
     keys = [
-        RIGHTS_KEY.format(user_id) for user_id in user_ids if user_id is not None
+        key.format(user_id)
+        for user_id in user_ids if user_id is not None
+        for key in (RIGHTS_KEY, UBA_RIGHTS_KEY)
     ]
     cache_delete_many(keys)
 

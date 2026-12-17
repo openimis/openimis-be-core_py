@@ -19,6 +19,23 @@ MODULE_NAME = "core"
 
 this = sys.modules[MODULE_NAME]
 
+# The two health insurance credentials (core/docs/uba.md), registered by `CoreConfig.ready`
+# when the location module is installed. The codes live here so that a module (claim,
+# policy, ...) can name a credential without importing location.
+#
+# CLAIM_ADMIN: the user administers the claims of a health facility.
+# ENROLMENT: the user enrols families of a village, as an enrolment officer.
+#
+# Writing such a link through `core.services.uba_services` aligns the dedicated tables
+# the rest of openIMIS still reads: `ClaimAdmin.health_facility` and `OfficerVillage`.
+CLAIM_ADMIN_UBA_LINK_TYPE = "CLAIM_ADMIN"
+ENROLMENT_UBA_LINK_TYPE = "ENROLMENT"
+
+HEALTH_FACILITY_MODEL = "location.healthfacility"
+VILLAGE_MODEL = "location.location"
+# the loc_type an ENROLMENT link is held on, a village
+VILLAGE_LOCATION_TYPE = "V"
+
 # Permissions, keyed by entity then action. Each action carries the pair
 # `(django permission name, openIMIS numeric right)`.
 #
@@ -71,6 +88,16 @@ DJANGO_PERMS = {
         "update": ("core.change_claimadmin", 121603),
         "delete": ("core.delete_claimadmin", 121604),
     },
+    # Administering the UserBusinessAccess links of other users (core/docs/uba.md).
+    # 1225xx: 1217xx is the user, 1218xx the payer, 1219xx location and 1221xx
+    # medical; no module declares a 1225xx right. Reading one's own links needs no
+    # right. Granted to the roles that administer users by migration 0043.
+    "userBusinessAccess": {
+        "query": ("core.view_userbusinessaccess", 122501),
+        "create": ("core.add_userbusinessaccess", 122502),
+        "update": ("core.change_userbusinessaccess", 122503),
+        "delete": ("core.delete_userbusinessaccess", 122504),
+    },
     # Not a model: unmasking is a capability, so there is no django model permission to
     # line it up with. The name is a placeholder until it gets a home.
     "maskedData": {
@@ -113,6 +140,10 @@ _PERM_CFG = {
     "gql_mutation_delete_claim_administrator_perms": ("claimAdministrator", "delete"),
     "gql_query_enable_viewing_masked_data_perms": ("maskedData", "query"),
     "gql_query_scheduled_jobs_perms": ("scheduledJob", "query"),
+    "gql_query_user_business_access_perms": ("userBusinessAccess", "query"),
+    "gql_mutation_create_user_business_access_perms": ("userBusinessAccess", "create"),
+    "gql_mutation_update_user_business_access_perms": ("userBusinessAccess", "update"),
+    "gql_mutation_delete_user_business_access_perms": ("userBusinessAccess", "delete"),
 }
 
 RIGHTS = RightsDeclaration(MODULE_NAME, DJANGO_PERMS, _PERM_CFG)
@@ -213,6 +244,10 @@ class CoreConfig(AppConfig):
 
     gql_query_enable_viewing_masked_data_perms = RIGHTS.perms("maskedData", "query")
     gql_query_scheduled_jobs_perms = RIGHTS.perms("scheduledJob", "query")
+    gql_query_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "query")
+    gql_mutation_create_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "create")
+    gql_mutation_update_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "update")
+    gql_mutation_delete_user_business_access_perms = RIGHTS.perms("userBusinessAccess", "delete")
     csrf_protect_login = None
 
     second_factor_policy = None
@@ -336,7 +371,48 @@ class CoreConfig(AppConfig):
         get_commands.cache_clear()
         get_commands()["createsuperuser"] = MODULE_NAME
 
+    @staticmethod
+    def _register_uba_link_types():
+        """
+        Declare the health insurance credentials, CLAIM_ADMIN on a health facility and
+        ENROLMENT on a village, when the location module that holds both models is
+        installed.
+
+        `params` says where they sit in the location tree, for the row filters:
+        `location_type` for a credential held on a Location of that type,
+        `location_field` for one held on a model hanging off a location.
+        """
+        from django.apps import apps
+
+        if not apps.is_installed("location"):
+            return
+        from core.uba_link_types import register_uba_link_type
+
+        register_uba_link_type(
+            ENROLMENT_UBA_LINK_TYPE,
+            "Enrolment officer of the village",
+            models=(VILLAGE_MODEL,),
+            params={"location_type": VILLAGE_LOCATION_TYPE},
+        )
+        register_uba_link_type(
+            CLAIM_ADMIN_UBA_LINK_TYPE,
+            "Claim administrator of the health facility",
+            models=(HEALTH_FACILITY_MODEL,),
+            params={"location_field": "location"},
+        )
+
     def ready(self):
+        # Before any app's migrations: a migration (or a receiver) that reads role
+        # rights through the live RoleRight model needs tblRoleRight.UBA, which
+        # migrate would otherwise add only when it reaches core's own migration.
+        from django.db.models.signals import pre_migrate
+        from .migration_guards import ensure_roleright_uba_column_pre_migrate
+
+        pre_migrate.connect(
+            ensure_roleright_uba_column_pre_migrate,
+            sender=self,
+            dispatch_uid="core_ensure_roleright_uba_column",
+        )
         from .gql.lenient_scalars import register_lenient_number_variables
         from .gql.relation_fields import register_relation_converters
 
@@ -363,6 +439,7 @@ class CoreConfig(AppConfig):
         from core.rights_sync import install as install_rights_sync
         install_rights_sync(self)
         self._install_task_boundaries()
+        self._register_uba_link_types()
 
         from core.auth import policy
         from core.module_config_registry import register_reloader, register_validator

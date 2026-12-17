@@ -115,6 +115,8 @@ class UtilsTestCase(TestCase):
         900101, 122000,
         # 900201: new right for /api/core/scheduled_jobs, which was on AllowAny.
         900201,
+        # UserBusinessAccess administration (docs/uba.md)
+        122501, 122502, 122503, 122504,
     ]
 
     def test_collect_all_gql_permissions(self):

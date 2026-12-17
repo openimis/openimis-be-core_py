@@ -13,7 +13,7 @@ from core.utils import (
     is_authentication_checked,
     set_authentication_checked,
 )
-from core.models.user_business_access import UserBusinessAccess
+from core.models.user_business_access import UserBusinessAccess, normalize_access_requirements
 from core.gql_errors import FORBIDDEN, UNAUTHENTICATED
 from core.service_errors import ServiceError
 
@@ -39,13 +39,17 @@ SERVICE_PERMISSION_ERROR_MODEL = ServiceError(
 SERVICE_AUTH_ERROR = SERVICE_AUTH_ERROR_MODEL.as_dict()
 SERVICE_PERMISSION_ERROR = SERVICE_PERMISSION_ERROR_MODEL.as_dict()
 
-# Shared format for business access checks:
-#   [content_type_label, object_id]
-#   [content_type_label, object_id, [perm_ids...]]
+# Shared format for business access checks (the "business map"):
+#   [content_type_label, object_ref]
+#   [content_type_label or None, object_ref, link_type or [link_types...]]
+#   [content_type_label, object_ref, [perm_ids...]]   (deprecated)
+# object_ref is the primary key or the uuid of the business object.
 ACCESS_REQUIREMENT_FORMAT = (
-    "List of [content_type_label, object_id] or "
-    "[content_type_label, object_id, [perm_ids...]] entries, "
-    "where content_type_label is 'app_label.modelname'."
+    "List of [content_type_label, object_ref] or "
+    "[content_type_label or None, object_ref, link_type(s)] entries, "
+    "where content_type_label is 'app_label.modelname', object_ref the primary key or "
+    "uuid of the object and link_type a code registered in core.uba_link_types. "
+    "Deprecated: [content_type_label, object_id, [perm_ids...]]."
 )
 
 
@@ -212,6 +216,19 @@ def has_role_perms(user, perm_list, *, list_evaluation_or=True):
 
 
 def satisfies_access_requirement(user, requirement, *, now=None):
+    """
+    Does `user` hold a link on the object of one business map? No right is checked,
+    except by the deprecated form, whose rights must be held globally.
+
+    A map naming link types is answered by `UserBusinessAccess.has_access` (the
+    object may be named by uuid, and the model may be left out). The other forms
+    keep their first behaviour.
+    """
+    business_maps = normalize_access_requirements([requirement])
+    if not business_maps:
+        return False
+    if business_maps[0].link_types:
+        return UserBusinessAccess.has_access(user, business_maps, now=now)
     content_type_label, object_id, perms = parse_access_requirement(requirement)
     if not content_type_label:
         return False
@@ -245,6 +262,83 @@ def evaluate_access_requirements(user, access_requirements, *, match_all=False, 
         for requirement in access_requirements
     ]
     return all(results) if match_all else any(results)
+
+
+def _right_keys(perm):
+    """The strings a right may appear as in a rights bag: itself, and its numeric id
+    when it is given by its django name."""
+    keys = {str(perm)}
+    if not str(perm).isdigit():
+        from core.rights_sync import right_id_for_permission_name
+
+        right_id = right_id_for_permission_name(str(perm))
+        if right_id is not None:
+            keys.add(str(right_id))
+    return keys
+
+
+def _uba_access_cache_key(user, business_maps, now):
+    if now is not None:
+        return None
+    user_id = getattr(user, "pk", None) or getattr(user, "id", None)
+    return ("uba", user_id, repr(business_maps))
+
+
+def has_business_access_perms(user, perm_list, access_requirements, *, list_evaluation_or=True, now=None):
+    """
+    The UBA branch of `User.has_perms`, reached once the global bag has failed.
+
+    A right of `perm_list` the global bag does not cover is still granted when it is
+    in the user's UBA bag (`RoleRight.uba = True`) and the user holds a valid
+    UserBusinessAccess link on the object of one of the business maps, under one of
+    the link types the map demands. The link and the right are two independent
+    questions: the link says which credential the user holds on the object, the bag
+    which rights that user may exercise on a linked object at all.
+
+    Deprecated maps (`[label, object_id, [perm_ids...]]`) keep their first meaning:
+    those rights held globally plus any link on the object grant `perm_list`.
+    """
+    from core.models.user import InteractiveUser
+
+    business_maps = normalize_access_requirements(access_requirements)
+    if not business_maps:
+        return False
+    for business_map in business_maps:
+        if business_map.perms is not None and satisfies_access_requirement(
+            user, [business_map.model_label, business_map.object_ref, business_map.perms], now=now
+        ):
+            return True
+    uba_maps = [business_map for business_map in business_maps if business_map.perms is None]
+    if not uba_maps or not perm_list:
+        return False
+    if isinstance(perm_list, str):
+        perm_list = [perm_list]
+    i_user = InteractiveUser.is_interactive_user(user)
+    if i_user is None:
+        # rights are carried by the interactive user, a link grants nothing without one
+        return False
+    uba_bag = {str(right) for right in i_user.uba_rights}
+    if not uba_bag:
+        return False
+
+    def in_uba_bag(perm):
+        return bool(_right_keys(perm) & uba_bag)
+
+    if list_evaluation_or:
+        if not any(in_uba_bag(perm) for perm in perm_list):
+            return False
+    else:
+        if not all(user.has_perm(perm) or in_uba_bag(perm) for perm in perm_list):
+            return False
+
+    cache_key = _uba_access_cache_key(user, uba_maps, now)
+    business_access_cache = get_business_access_cache()
+    if cache_key is not None and cache_key in business_access_cache:
+        return business_access_cache[cache_key]
+    has_access = UserBusinessAccess.has_access(user, uba_maps, now=now)
+    if cache_key is not None:
+        business_access_cache[cache_key] = has_access
+    return has_access
 
 
 def user_has_permissions(
