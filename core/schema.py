@@ -2068,6 +2068,131 @@ class DuplicateRoleMutation(OpenIMISMutation):
             ]
 
 
+def _uba_day_start(value):
+    """A `dateValidFrom` date as the first instant of that day."""
+    if value is None or isinstance(value, py_datetime):
+        return value
+    return py_datetime.combine(value, py_datetime.min.time())
+
+
+def _uba_day_end(value):
+    """A `dateValidTo` date as the last instant of that day: the end date is inclusive."""
+    if value is None or isinstance(value, py_datetime):
+        return value
+    return py_datetime.combine(value, py_datetime.max.time())
+
+
+class UserBusinessAccessBase:
+    link_type = graphene.String(
+        description="Code of a UBA link type registered for business_object_model "
+                    "(see the ubaLinkTypes query)")
+    business_object_model = graphene.String(
+        description="'<app_label>.<model>' of the linked object, e.g. location.healthfacility")
+    object_id = graphene.String(description="Primary key or uuid of the linked object")
+    date_valid_from = graphene.Date(required=False, description="Default: today")
+    date_valid_to = graphene.Date(
+        required=False, description="Last day the link is valid, inclusive. Default: none")
+    active = graphene.Boolean(required=False)
+
+
+class CreateUserBusinessAccessMutation(OpenIMISMutation):
+    """
+    Link a user to a business object under a credential (UBA). Needs the UBA create right.
+    """
+
+    _mutation_module = "core"
+    _mutation_class = "CreateUserBusinessAccessMutation"
+
+    class Input(UserBusinessAccessBase, OpenIMISMutation.Input):
+        user_id = graphene.String(
+            required=True, description="id of the core user (or uuid of its interactive user)")
+        link_type = graphene.String(required=True)
+        business_object_model = graphene.String(required=True)
+        object_id = graphene.String(required=True)
+
+    @classmethod
+    def async_mutate(cls, user, **data):
+        from core.services.uba_services import create_user_business_access
+
+        try:
+            if type(user) is AnonymousUser or not user.id:
+                raise PermissionDenied(_("mutation.authentication_required"))
+            if not user.has_perms(CoreConfig.gql_mutation_create_user_business_access_perms):
+                raise PermissionDenied(_("unauthorized"))
+            data["date_valid_from"] = _uba_day_start(data.get("date_valid_from"))
+            data["date_valid_to"] = _uba_day_end(data.get("date_valid_to"))
+            create_user_business_access(data, user)
+            return None
+        except Exception as exc:
+            return [{
+                "message": "core.mutation.failed_to_create_user_business_access",
+                "detail": str(exc),
+            }]
+
+
+class UpdateUserBusinessAccessMutation(OpenIMISMutation):
+    """
+    Change a UBA link: its credential, object, validity window or active flag; fields not
+    sent are left as they are. Needs the UBA update right.
+    """
+
+    _mutation_module = "core"
+    _mutation_class = "UpdateUserBusinessAccessMutation"
+
+    class Input(UserBusinessAccessBase, OpenIMISMutation.Input):
+        uuid = graphene.String(required=True)
+
+    @classmethod
+    def async_mutate(cls, user, **data):
+        from core.services.uba_services import update_user_business_access
+
+        try:
+            if type(user) is AnonymousUser or not user.id:
+                raise PermissionDenied(_("mutation.authentication_required"))
+            if not user.has_perms(CoreConfig.gql_mutation_update_user_business_access_perms):
+                raise PermissionDenied(_("unauthorized"))
+            if "date_valid_from" in data:
+                data["date_valid_from"] = _uba_day_start(data["date_valid_from"])
+            if "date_valid_to" in data:
+                data["date_valid_to"] = _uba_day_end(data["date_valid_to"])
+            update_user_business_access(data, user)
+            return None
+        except Exception as exc:
+            return [{
+                "message": "core.mutation.failed_to_update_user_business_access",
+                "detail": str(exc),
+            }]
+
+
+class DeleteUserBusinessAccessMutation(OpenIMISMutation):
+    """
+    Deactivate UBA links (soft delete, the history is kept). Needs the UBA delete right.
+    """
+
+    _mutation_module = "core"
+    _mutation_class = "DeleteUserBusinessAccessMutation"
+
+    class Input(OpenIMISMutation.Input):
+        uuids = graphene.List(graphene.String, required=True)
+
+    @classmethod
+    def async_mutate(cls, user, **data):
+        from core.services.uba_services import delete_user_business_accesses
+
+        if type(user) is AnonymousUser or not user.id:
+            raise PermissionDenied(_("mutation.authentication_required"))
+        if not user.has_perms(CoreConfig.gql_mutation_delete_user_business_access_perms):
+            raise PermissionDenied(_("unauthorized"))
+        failures = delete_user_business_accesses(data.get("uuids") or [], user)
+        return [
+            {
+                "message": "core.mutation.failed_to_delete_user_business_access",
+                "detail": f"{uuid}: {detail}",
+            }
+            for uuid, detail in failures
+        ] or None
+
+
 class UserBase:
     uuid = graphene.String(
         required=False,
@@ -2921,6 +3046,10 @@ class Mutation(graphene.ObjectType):
     delete_role = DeleteRoleMutation.Field()
     duplicate_role = DuplicateRoleMutation.Field()
 
+    create_user_business_access = CreateUserBusinessAccessMutation.Field()
+    update_user_business_access = UpdateUserBusinessAccessMutation.Field()
+    delete_user_business_access = DeleteUserBusinessAccessMutation.Field()
+
     create_user = CreateUserMutation.Field()
     update_user = UpdateUserMutation.Field()
     delete_user = DeleteUserMutation.Field()
@@ -2966,7 +3095,31 @@ def on_role_mutation(sender, **kwargs):
     return []
 
 
+def _uba_mutation_users(data):
+    """The users whose links a UBA mutation writes: its `uuid` is a link's, not a user's."""
+    from core.services.uba_services import resolve_core_user
+
+    if data.get("user_id"):
+        user = resolve_core_user(data["user_id"])
+        return [user] if user else []
+    uuids = data.get("uuids") or ([data["uuid"]] if data.get("uuid") else [])
+    users = {}
+    for link_uuid in uuids:
+        try:
+            link = UserBusinessAccess.objects.all().filter(uuid=link_uuid).select_related("user").first()
+        except (ValidationError, ValueError, TypeError):
+            link = None
+        if link is not None:
+            users[link.user_id] = link.user
+    return list(users.values())
+
+
 def on_user_mutation(sender, **kwargs):
+    if "UserBusinessAccess" in str(sender._mutation_class):
+        # journalled on the user the links belong to
+        for impacted in _uba_mutation_users(kwargs["data"]):
+            UserMutation.objects.create(core_user=impacted, mutation_id=kwargs["mutation_log_id"])
+        return []
     uuid = kwargs["data"].get("uuid", None)
     if not uuid:
         return []
