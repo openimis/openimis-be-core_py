@@ -266,6 +266,15 @@ class RoleRight(VersionedModel):
         managed = True
         app_label = 'core'
         db_table = "tblRoleRight"
+        # a role carries a right at most once per bag; the history rows (validity_to
+        # set) are not concerned
+        constraints = [
+            models.UniqueConstraint(
+                fields=["role", "right_id", "uba"],
+                condition=models.Q(validity_to__isnull=True),
+                name="rolerigh_unique_valid_role_right_uba",
+            )
+        ]
 
 
 class InteractiveUser(OpenIMISMigrationModel):

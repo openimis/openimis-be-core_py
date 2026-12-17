@@ -6,11 +6,39 @@
 #    earlier in the plan may already query role rights through the live RoleRight model.
 #    Here it is added only when still missing (e.g. when the migration is run without the
 #    receiver, by `migrate core 0042`).
-# 2. UserBusinessAccess.link_type widened from 36 to 64 characters.
+# 2. A role carries a right at most once per bag: the duplicate valid
+#    (role, right_id, uba) rows an existing database may hold are expired first (the
+#    oldest row is kept), then the partial unique constraint is added.
+# 3. UserBusinessAccess.link_type widened from 36 to 64 characters.
+
+from datetime import datetime
 
 from django.db import migrations, models
+from django.db.models import Count, Min
 
 import core.migration_guards
+
+
+def expire_duplicate_valid_role_rights(apps, schema_editor):
+    """
+    Keep one valid row per (role, right_id, uba), the oldest, and expire the others: they
+    become history rows, which the unique constraint does not cover. What the role grants
+    does not change, a duplicate granting nothing the kept row does not.
+    """
+    role_right_model = apps.get_model("core", "RoleRight")
+    valid = role_right_model.objects.filter(validity_to__isnull=True)
+    duplicates = (
+        valid.values("role_id", "right_id", "uba")
+        .annotate(row_count=Count("id"), kept_id=Min("id"))
+        .filter(row_count__gt=1)
+    )
+    now = datetime.now()
+    for duplicate in list(duplicates):
+        valid.filter(
+            role_id=duplicate["role_id"],
+            right_id=duplicate["right_id"],
+            uba=duplicate["uba"],
+        ).exclude(id=duplicate["kept_id"]).update(validity_to=now)
 
 
 class Migration(migrations.Migration):
@@ -40,6 +68,16 @@ class Migration(migrations.Migration):
                     ),
                 ),
             ],
+        ),
+        # not undone: the expired duplicates granted nothing their kept row does not
+        migrations.RunPython(expire_duplicate_valid_role_rights, migrations.RunPython.noop),
+        migrations.AddConstraint(
+            model_name='roleright',
+            constraint=models.UniqueConstraint(
+                condition=models.Q(('validity_to__isnull', True)),
+                fields=('role', 'right_id', 'uba'),
+                name='rolerigh_unique_valid_role_right_uba',
+            ),
         ),
         migrations.AlterField(
             model_name='historicaluserbusinessaccess',
