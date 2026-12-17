@@ -19,6 +19,23 @@ MODULE_NAME = "core"
 
 this = sys.modules[MODULE_NAME]
 
+# The two health insurance credentials (core/docs/uba.md), registered by `CoreConfig.ready`
+# when the location module is installed. The codes live here so that a module (claim,
+# policy, ...) can name a credential without importing location.
+#
+# CLAIM_ADMIN: the user administers the claims of a health facility.
+# ENROLMENT: the user enrols families of a village, as an enrolment officer.
+#
+# Writing such a link through `core.services.uba_services` aligns the dedicated tables
+# the rest of openIMIS still reads: `ClaimAdmin.health_facility` and `OfficerVillage`.
+CLAIM_ADMIN_UBA_LINK_TYPE = "CLAIM_ADMIN"
+ENROLMENT_UBA_LINK_TYPE = "ENROLMENT"
+
+HEALTH_FACILITY_MODEL = "location.healthfacility"
+VILLAGE_MODEL = "location.location"
+# the loc_type an ENROLMENT link is held on, a village
+VILLAGE_LOCATION_TYPE = "V"
+
 # Permissions, keyed by entity then action. Each action carries the pair
 # `(django permission name, openIMIS numeric right)`.
 #
@@ -354,6 +371,36 @@ class CoreConfig(AppConfig):
         get_commands.cache_clear()
         get_commands()["createsuperuser"] = MODULE_NAME
 
+    @staticmethod
+    def _register_uba_link_types():
+        """
+        Declare the health insurance credentials, CLAIM_ADMIN on a health facility and
+        ENROLMENT on a village, when the location module that holds both models is
+        installed.
+
+        `params` says where they sit in the location tree, for the row filters:
+        `location_type` for a credential held on a Location of that type,
+        `location_field` for one held on a model hanging off a location.
+        """
+        from django.apps import apps
+
+        if not apps.is_installed("location"):
+            return
+        from core.uba_link_types import register_uba_link_type
+
+        register_uba_link_type(
+            ENROLMENT_UBA_LINK_TYPE,
+            "Enrolment officer of the village",
+            models=(VILLAGE_MODEL,),
+            params={"location_type": VILLAGE_LOCATION_TYPE},
+        )
+        register_uba_link_type(
+            CLAIM_ADMIN_UBA_LINK_TYPE,
+            "Claim administrator of the health facility",
+            models=(HEALTH_FACILITY_MODEL,),
+            params={"location_field": "location"},
+        )
+
     def ready(self):
         # Before any app's migrations: a migration (or a receiver) that reads role
         # rights through the live RoleRight model needs tblRoleRight.UBA, which
@@ -392,6 +439,7 @@ class CoreConfig(AppConfig):
         from core.rights_sync import install as install_rights_sync
         install_rights_sync(self)
         self._install_task_boundaries()
+        self._register_uba_link_types()
 
         from core.auth import policy
         from core.module_config_registry import register_reloader, register_validator
